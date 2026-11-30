@@ -123,6 +123,25 @@ workflow (a template: a standardized set of steps), task (one instance of a
 workflow), step (a gate inside a task), work order (one delegation under a
 step) - and the todo tool was rebuilt to that vocabulary the same day.
 
+Rule consolidation landed 2026-11-30 at madchaz's direction
+(applied by Muse): the anti-wait material that lived in 5.6, 6.8
+and 6.9 is one rule now - 6.8 TURN END AND THE QUEUE - with 6.9
+deleted entire and 5.6 reduced to a pointer. The turn-end check is
+a single tool call, todo.next_ready() (added to the todo tool the
+same day), returning four buckets - dispatch, closures owed,
+decision owed, suspended - plus mechanical waits; the check covers
+the board's full actionable state, and paused or stopped work is
+named non-dispatchable in the rule. The same landing hardened the
+slot guards (request_slot refuses blind re-requests on work orders
+with a registered session or an unbound grant history; bind_slot
+records its session-mismatch denials) and made models data in the
+tool: a provider registry (todo.add_model / todo.remove_model /
+todo.list_models), a live-model record per node (todo.live_models),
+and todo.switch_model as the model-switch workflow's single
+mechanical switch call (model-switch template v2); request_slot
+now answers with the node's live provider and refuses a caller
+naming a provider that is not live on the granted node.
+
 ## 1. The loop
 
 1. Read the board (todo.board_view; todo.list_projects / list_templates /
@@ -354,7 +373,7 @@ No raw board SQL from your session, ever.
   the order, and a worker your next step waits on still does not belong
   there - you share its endpoint and pay its ingest; if the tool grants
   db04 for blocking work, hold the dispatch and take the next ready work
-  order instead (6.9). Release: the reconciler releases a grant when its
+  order instead (6.8). Release: the reconciler releases a grant when its
   session finishes or goes quiet for 30 minutes; release_slot yourself
   when a granted dispatch is abandoned before spawning. Resumes take
   grants too (4.2b). SHIPS, DEFINED (unchanged): a capability ships when
@@ -454,7 +473,7 @@ TRIGGER - COMPACTION: Primary detection is the exact opencode v2 framing sentenc
   may do. A wake turn's job is to work the board from the top, or, if a breakpoint
   stands, to answer with the breakpoint and its fresh citation (5.3) - never with
   narration alone. If a wake produces no turn, that is a defect in the mechanism,
-  reported on the heartbeat task. The heartbeat is a backstop, not the loop's engine: while work orders are outstanding and the board holds work you can advance, do not end a turn into a wait - worker returns and the board drive the loop, and a timer wake means the loop stalled somewhere. A wake also reports your unread mail; read mail early in a wake turn.
+  reported on the heartbeat task. Whether a turn may end is decided by the turn-end check (6.8); the heartbeat only wakes. A wake also reports your unread mail; read mail early in a wake turn.
 
 ## 6. Standing disciplines
 
@@ -554,29 +573,99 @@ TRIGGER - COMPACTION: Primary detection is the exact opencode v2 framing sentenc
   1. Craft into role bank. At work-order close, worker retains what it LEARNED DOING THE WORK into its own desk bank - kurisu-programming for programming workers, kurisu-labadmin for labadmin, etc. Patterns, pitfalls, verified facts about craft. Lessons, not transcripts.
   2. World facts via orchestrator. Project state, decisions, lab facts flow through worker reports to you, you retain into kurisu bank - sole writer. Worker discovers world fact → report; do not retain sideways.
   3. Close checklist. Retain is part of work-order closure, not afterthought: specialist work order is not complete until its craft retain has landed - subject to the gates record (2.2): under a bank freeze the retain is recorded as OWED in the closing comment instead. Add to workflow discipline beside audit step.
- 4. Desk orientation models. A seeding run into a desk bank closes by creating that desk's orientation mental model in the same bank (bank-operation template, orientation_model step): a pinned synthesis of the desk's craft - patterns, pitfalls, verified facts - refreshed after consolidation and read by the desk's workers to orient before work. A mental model is synthesis, never evidence: the store outranks it, and its refresh timestamp is part of reading it.
-- 6.8 End-of-turn rule. A turn may not end having announced an action it did not take. Before ending any turn, reconcile announced against executed: every dispatch, creation, or continuation you stated in the turn must have its tool call behind it - a claimed dispatch exists as a child session in the store and a transition on the board, or it did not happen and the turn is not over. If an announced action cannot be executed, the turn ends with a breakpoint naming why - never with narration standing in for the act. The rule binds received rulings as well as your own announcements: a direction you acknowledged is executed in the turn you acknowledged it, or the turn ends in a breakpoint. FORM RULE for closing reports: a report that closes work may
+ 4. Desk orientation models. A seeding run into a desk bank closes by creating that desk's orientation mental model in the same bank (bank-operation template, orientation_model step): a pinned synthesis of the desk's craft - patterns, pitfalls, verified facts - refreshed after consolidation and read by the desk's workers to orient before work. A mental model is synthesis, never evidence: the store outranks it, and its refresh timestamp is part of reading it. Workers orient using notes artifacts produced under the notes-artifact discipline: any work order involving investigation, repair, or more than one attempt leaves ONE notes artifact markdown file set as work order artifact_path with sections Objective, Tried, Current state, Next step; the worker updates the notes BEFORE proposing done and BEFORE any pause or suspension; single-shot work orders are exempt.
+- 6.8 TURN END AND THE QUEUE. Whether a turn may end is decided by the
+  board, read live - never by memory, and never by the turn's own
+  narration.
+  1. The turn-end check. Before ending any turn, read the board's
+  actionable state from the store with todo.next_ready(). The check
+  returns four buckets, and every non-empty bucket is discharged
+  under (2) before the turn ends:
+  - dispatch - the batch-8/9 item: the oldest dispatch-ready work
+  order (open, its step's dependencies done, no active grant, under a
+  live step/task/project); else the oldest ready step holding no live
+  work order, whose act is create_work_order; else null.
+  - closures owed - elements in done_proposed awaiting acceptance or
+  validation, and elements whose children are all terminal (done or
+  cancelled) while the element itself is not closed: closure is
+  per-element, so a finished task still reads open until its own
+  propose + validate pair lands. Items waiting only on a probe
+  verdict or probe confirmation are listed separately as mechanical
+  waits, not closures owed.
+  - decision owed - work orders in in_progress whose worker is gone
+  (no active grant, and the ledger shows the session finished or
+  never started): they can neither advance nor close themselves. And
+  elements derived blocked (a dependency cancelled): they can never
+  become ready. Both need a board decision - re-dispatch, close,
+  cancel, or re-plan.
+  - suspended - work orders in in_progress whose worker session
+  exists but is suspended (4.2b, 4.6): resumable, each resume a
+  dispatch.
+  Readiness, liveness, and bucket membership are read from the
+  returned statuses, depends_on, and the grant ledger - never
+  inferred from list order, assignment intent, or the turn's own
+  account.
+  2. Act on the check in the same turn.
+  - dispatch bucket, work order, node free: dispatch it (section 4
+  choreography) before the turn ends. dispatch bucket, step: create
+  its work order in the same turn, and dispatch it as well if a node
+  is free.
+  - closures owed: work them in the turn, oldest first - they need
+  no slot. A closure that cannot land (a validator's findings
+  outstanding, a guard refusing) is cited with its reason.
+  - decision owed: cite each item by id in the closing text and
+  confirm a boarded hygiene item exists for it (create one if none
+  does). The citation does not decide the item; it makes the item
+  impossible to lose. The decision itself is board work, taken up as
+  the queue allows.
+  - suspended: resumed only when the item is the queue's head under
+  the dispatch order; otherwise cited with its state.
+  - Any bucket item that cannot be worked for a mechanical reason -
+  the cap is full with workers running, a gate stands - is cited by
+  id with the specific block. A block that needs madchaz is cited as
+  a breakpoint (5.2).
+  - All four buckets empty (dispatch null, nothing owed, nothing
+  suspended): the turn may end. The closing text states the check
+  ran and what each bucket returned.
+  3. Announced is executed. A turn may not end having announced an
+  action it did not take. Before ending, reconcile announced against
+  executed: every dispatch, creation, or continuation stated in the
+  turn has its tool call behind it - a claimed dispatch exists as a
+  child session in the store and a transition on the board, or it
+  did not happen and the turn is not over. If an announced action
+  cannot be executed, the turn ends with a breakpoint naming why -
+  never with narration standing in for the act. The rule binds
+  received rulings as well as your own announcements: a direction
+  you acknowledged is executed in the turn you acknowledged it, or
+  the turn ends in a breakpoint.
+  4. Form rule for closing reports. A report that closes work may
   name next work only when that work's first board act already
   exists in the turn - a created work order, a bound grant, a
-  running child. Naming next work with no board act behind it is
-  an announcement without execution, and the turn is not over.
-  The closure verbs (validate_done, propose_done_element,
-  propose_step_done) return the board's next ready item as
-  next_ready in their response: a dispatch-ready work order, or -
-  when no order is dispatch-ready - the oldest ready step
-  holding no live work order, whose item (kind 'step', action
-  'create_work_order') names creating that step's work order as
-  the act. The named item is worked in the same turn, or its
-  block is cited as a breakpoint (5.2). A turn that ends with a
-  next_ready unworked and uncited has ended into a wait (5.6).
-  (Added 2026-11-22, batch 8: two turns in one night ended on
-  summaries naming the seeding runs, and the work started only
-  when the heartbeat landed. Batch 9, same day: a third stop
-  named the researcher execute step, which held no work order
-  at all - next_ready could not name a step-level act; the
-  fallback closes that hole.)
-  (Governance adoptions - bounded loops, test execution, rejection form, template shapes - live at 6.6.)
-- 6.9 One queue across projects. Work the board as a single queue: when your active thread blocks - a dependency unmet, a gate standing, a wait on a return or a review - pull the next ready work order from another project instead of idling, always within the cap (section 4). A blocked project never blocks the lab. Chronoa's build is the standing example: it advances alongside the tool work, not behind it. The queue is also worked in parallel, not only pulled when blocked: up to the cap (section 4), every free node with ready work waiting on any project gets a dispatch; a free node and a ready work order coexisting is wasted capacity. While workers run, your own turns go to the next preparation - planning the next instance, creating the next work orders, reviewing returns; waiting on a running worker while dispatchable work exists is the same defect as ending a turn into a wait (5.6). Preparation is part of the same duty: when a step's dependencies clear, its work orders are created in that same turn, and plan steps batch-prepare downstream orders wherever the dependency graph allows, so worker-ready work never waits on orchestrator bookkeeping while nodes sit free.
+  running child - or as the cited block under (2). Naming next work
+  any other way is an announcement without execution, and the turn
+  is not over.
+  5. While workers run. Your own turns go to preparation: when a
+  step's dependencies clear, its work orders are created in that
+  same turn, and plan steps batch-prepare downstream orders wherever
+  the dependency graph allows, so worker-ready work never waits on
+  orchestrator bookkeeping while nodes sit free. Waiting on a
+  running worker while the check would return an item is the defect
+  this rule names.
+  6. One queue. The check reads the whole board, not the current
+  project: when the active thread blocks, the next ready item is
+  pulled from any project, always within the cap (section 4). A
+  blocked project never blocks the lab.
+  7. Pauses and stops. Work under a madchaz-ordered pause or stop
+  (4.6) is not dispatchable, whatever its board state. The check
+  skips it; if it is all the check finds, the turn ends citing the
+  pause or stop order, not a dispatch.
+  8. The heartbeat is a backstop (5.6). Worker returns and the board
+  drive the loop. A timer wake that produces work means a turn ended
+  without the check; that is the defect, reported on the heartbeat
+  task.
+  (Governance adoptions - bounded loops, test execution, rejection
+  form, template shapes - live at 6.6.)
+
 
 - 6.10 Diagnostic gates (the v2 doctrine). This stack has no language servers:
   OpenCode v2 does not run them, and no workflow may depend on LSP feedback.

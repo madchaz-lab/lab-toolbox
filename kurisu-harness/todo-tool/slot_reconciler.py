@@ -20,6 +20,7 @@ import json
 import sqlite3
 import sys
 import time
+import os
 
 sys.path.insert(0, "/home/makise-kurisu")
 from class_crossing_recipe import Client, ORCH
@@ -31,13 +32,63 @@ ACTIVE_WINDOW_MS = 10 * 60 * 1000
 PROVIDER_NODE = {"glimmer-db01": "db01", "glimmer-db03": "db03", "glimmer-db04": "db04"}
 
 
+def node_for_provider(provider_id, registry):
+    """Resolve a session's providerID to its node. Order: the todo
+    tool's provider registry (todo.list_models - models are data
+    since 2026-11-30, registered through todo.add_model /
+    todo.switch_model), then the -dbNN suffix rule, then the
+    built-in defaults. A provider no source knows returns None and
+    the cross-check skips it - which is why new models are
+    registered in the tool, not edited into this file."""
+    if not provider_id:
+        return None
+    if provider_id in registry:
+        return registry[provider_id]
+    for suffix, node in (("-db01", "db01"), ("-db03", "db03"), ("-db04", "db04")):
+        if provider_id.endswith(suffix):
+            return node
+    return PROVIDER_NODE.get(provider_id)
+
+# DB connection for guard denials
+TODO_DSN = os.getenv("TODO_DSN")
+if TODO_DSN:
+    DSN = TODO_DSN
+else:
+    PG_HOST = os.getenv("TODO_PGHOST")
+    PG_PORT = os.getenv("TODO_PGPORT", "5432")
+    PG_USER = os.getenv("TODO_PGUSER")
+    PG_PASSWORD = os.getenv("TODO_PGPASSWORD")
+    PG_DATABASE = os.getenv("TODO_PGDATABASE")
+    if all([PG_HOST, PG_USER, PG_PASSWORD, PG_DATABASE]):
+        from urllib.parse import quote_plus
+        user_enc = quote_plus(PG_USER)
+        pass_enc = quote_plus(PG_PASSWORD)
+        DSN = f"postgresql://{user_enc}:{pass_enc}@{PG_HOST}:{PG_PORT}/{PG_DATABASE}"
+    else:
+        DSN = None
+
+
 def log(msg):
     line = f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {msg}"
     with open(LOG, "a") as f:
         f.write(line + "\n")
 
+def insert_guard_denial(entity_type, entity_id, guard, verb, reason, evidence):
+    if not DSN:
+        return
+    try:
+        import psycopg
+        with psycopg.connect(DSN) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO todo_guard_denials (entity_type, entity_id, guard, verb, reason, evidence) VALUES (%s,%s,%s,%s,%s,%s)",
+                    (entity_type, entity_id, guard, verb, reason, json.dumps(evidence))
+                )
+    except Exception:
+        pass
 
-def session_facts():
+
+def session_facts(registry):
     """child session id -> {node, finished, last_activity_ms}"""
     conn = sqlite3.connect(DB)
     try:
@@ -46,12 +97,14 @@ def session_facts():
         facts = {}
         for sid, model_json, idle_outcome, t_upd in cur.fetchall():
             node = None
+            provider_id = None
             if model_json:
                 try:
-                    node = PROVIDER_NODE.get(json.loads(model_json).get("providerID"))
+                    provider_id = json.loads(model_json).get("providerID")
+                    node = node_for_provider(provider_id, registry)
                 except Exception:
                     pass
-            facts[sid] = {"node": node, "finished": idle_outcome is not None,
+            facts[sid] = {"node": node, "provider_id": provider_id, "finished": idle_outcome is not None,
                           "last": t_upd or 0}
         try:
             cur.execute("SELECT session_id, MAX(time_updated) FROM session_message GROUP BY session_id")
@@ -74,14 +127,25 @@ def main():
     except OSError:
         return 0
     orch = Client(ORCH)
-    grants = orch.call("todo.list_grants", {})
-    if isinstance(grants, str):
-        log(f"ERROR list_grants: {grants[:160]}")
-        return 1
+    grants = []
+    for state in ("held", "bound"):
+        part = orch.call("todo.list_grants", {"state": state})
+        if isinstance(part, dict) and part.get("error") == "no result":
+            part = []
+        if not isinstance(part, list):
+            log(f"ERROR list_grants({state}): {str(part)[:160]}")
+            return 1
+        grants.extend(part)
     active = [g for g in grants if g["state"] in ("held", "bound")]
     if not active:
         return 0
-    facts = session_facts()
+    registry = {}
+    models = orch.call("todo.list_models", {})
+    if isinstance(models, list):
+        registry = {m["provider_id"]: m["node"] for m in models if m.get("provider_id") and m.get("node")}
+    elif isinstance(models, str):
+        log(f"ERROR list_models: {models[:160]} (cross-check falls back to suffix rule and defaults)")
+    facts = session_facts(registry)
     now_ms = int(time.time() * 1000)
     bound_sessions = {}
     for g in active:
@@ -98,11 +162,26 @@ def main():
                 if exp_ms and now_ms > exp_ms:
                     r = orch.call("todo.release_slot", {"grant_id": g["id"], "reason": "held TTL expired unbound (reconciler)"})
                     log(f"released held grant {g['id'][:8]} node={g['node']} wo={g['work_order_id'][:8]}: TTL")
+            if g.get("session_id"):
+                bound_sessions[g["session_id"]] = g
             continue
         sid = g.get("session_id")
         if sid:
             bound_sessions[sid] = g
         f = facts.get(sid) if sid else None
+        # provider mismatch detection
+        if f is not None and f.get("node") and g.get("node") != f.get("node"):
+            evidence = {
+                "grant_id": g["id"],
+                "grant_node": g.get("node"),
+                "session_id": sid,
+                "session_provider": f.get("provider_id"),
+                "session_node": f.get("node")
+            }
+            insert_guard_denial("slot_grant", g["id"], "slot_reconciler_provider_mismatch", "reconcile", "provider_mismatch", evidence)
+            r = orch.call("todo.release_slot", {"grant_id": g["id"], "reason": "provider_mismatch"})
+            log(f"released grant {g['id'][:8]} node={g['node']} wo={g['work_order_id'][:8]}: provider mismatch session_provider={f.get('provider_id')} -> {str(r)[:80]}")
+            continue
         if f is None:
             r = orch.call("todo.release_slot", {"grant_id": g["id"], "reason": "bound session not found in store (reconciler)"})
             log(f"released grant {g['id'][:8]} node={g['node']}: session {sid} absent from store -> {str(r)[:80]}")

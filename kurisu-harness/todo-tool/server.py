@@ -86,6 +86,18 @@ MIGRATIONS = [
      [
         "CREATE OR REPLACE VIEW todo_agent_load AS SELECT assigned_worker, count(*) FILTER (WHERE status = 'open') AS open_tasks, count(*) FILTER (WHERE status = 'in_progress') AS in_progress_tasks, count(*) FILTER (WHERE status = 'done') AS done_tasks, now() AS updated_at, count(*) FILTER (WHERE status = 'done_proposed') AS done_proposed_tasks FROM todo_work_orders GROUP BY assigned_worker",
      ]),
+    ("slot-providers-registry-2026-11-30",
+     "Slot provider registry (madchaz direction, 2026-11-30): providerID -> node as data in todo_slot_providers, managed through todo.add_model / todo.remove_model / todo.list_models, so registering a new model is a board operation, never a code edit. The reconciler's provider cross-check reads the registry; the 2026-11-30 grant mismatch survived because the mapping lived in code. Seeded with the three production Glimmer providers.",
+     [
+        "CREATE TABLE IF NOT EXISTS todo_slot_providers (provider_id text PRIMARY KEY, node text NOT NULL, model text, notes text, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now())",
+        "INSERT INTO todo_slot_providers (provider_id, node, model) VALUES ('glimmer-db01','db01','Muse-Glimmer-30B-KQuant-Dynamic-Q4_K_XL'), ('glimmer-db03','db03','Muse-Glimmer-30B-KQuant-Dynamic-Q4_K_XL'), ('glimmer-db04','db04','Muse-Glimmer-30B-KQuant-Dynamic-Q4_K_XL') ON CONFLICT (provider_id) DO NOTHING",
+     ]),
+    ("node-live-models-2026-11-30",
+     "Live model per node (madchaz direction, 2026-11-30): todo_node_live records which provider each node's endpoint is serving NOW, maintained by todo.set_live_model as part of a model switch. request_slot answers with the live provider and, when the caller names a provider, refuses to grant a node serving a different model - dispatch takes the running model into consideration instead of assuming it. Seeded with Glimmer on all three nodes.",
+     [
+        "CREATE TABLE IF NOT EXISTS todo_node_live (node text PRIMARY KEY, provider_id text NOT NULL, model text, updated_at timestamptz NOT NULL DEFAULT now())",
+        "INSERT INTO todo_node_live (node, provider_id, model) VALUES ('db01','glimmer-db01','Muse-Glimmer-30B-KQuant-Dynamic-Q4_K_XL'), ('db03','glimmer-db03','Muse-Glimmer-30B-KQuant-Dynamic-Q4_K_XL'), ('db04','glimmer-db04','Muse-Glimmer-30B-KQuant-Dynamic-Q4_K_XL') ON CONFLICT (node) DO NOTHING",
+     ]),
 ]
 
 def run_migrations():
@@ -1193,6 +1205,14 @@ def start_work_order(work_order_id: str, expected_revision: Optional[int] = None
     check_revision("work_order", work_order_id, expected_revision)
     with get_conn() as conn:
         with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM todo_slot_grants WHERE work_order_id=%s AND state='bound'", (work_order_id,))
+            has_bound_grant = cur.fetchone() is not None
+    if not has_bound_grant:
+        _record_denial("work_order", work_order_id, "start_work_order", "start_work_order",
+                       "start_without_bound_grant", {"work_order_id": work_order_id})
+        raise ValueError("start requires a bound slot grant for this work order - dispatch first (request_slot, spawn, bind_slot); a start with no bound grant is a cap bypass")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
             cur.execute("SELECT status FROM todo_steps WHERE id=%s", (step_id,))
             step_row = cur.fetchone()
             if step_row["status"] == "open":
@@ -1300,12 +1320,10 @@ def accept_work_order(work_order_id: str, expected_revision: Optional[int] = Non
     token_agent = _step_owner_of(auth, str(order["step_id"]))
     check_status("work_order", work_order_id, "done_proposed")
     check_revision("work_order", work_order_id, expected_revision)
-    update_metadata("work_order", work_order_id, {"accepted_by": token_agent, "accepted_at": int(time.time())})
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("UPDATE todo_work_orders SET revision=revision+1, updated_at=now() WHERE id=%s", (work_order_id,))
-    with get_conn() as conn:
-        with conn.cursor() as cur:
+            cur.execute("UPDATE todo_work_orders SET metadata = COALESCE(metadata, '{}'::jsonb) || %s::jsonb, revision=revision+1, updated_at=now() WHERE id=%s",
+                        (json.dumps({"accepted_by": token_agent, "accepted_at": int(time.time())}), work_order_id))
             write_transition(conn, "work_order", work_order_id, "done_proposed", "done_proposed", "step_owner", token_agent)
     return {"ok": True}
 
@@ -1418,6 +1436,141 @@ def _next_ready():
             "ready_count": len(ready_steps),
             "free_nodes": free_nodes}
 
+@mcp.tool(name="todo.next_ready")
+def next_ready():
+    """The board's actionable state, read on demand (2026-11-30,
+    madchaz's direction; AGENTS.md 6.8's turn-end check is its first
+    consumer). One call returns four buckets: dispatch (the batch-8/9
+    item the closure verbs carry), closures_owed (done_proposed elements
+    awaiting acceptance or validation, and elements whose children are
+    all terminal while the element itself is unclosed - closure is
+    per-element), decision_owed (in_progress work orders whose worker
+    is gone, and elements blocked by a cancelled dependency), and
+    suspended (in_progress orders whose worker session exists but went
+    quiet). Probe-pending validations are mechanical_waits, not owed
+    work."""
+    auth = get_auth()
+    if not auth or auth.get("cls") not in ("orchestrator", "validator"):
+        raise PermissionError("orchestrator or validator required")
+    dispatch = _next_ready()
+    closures_owed, mechanical_waits, decision_owed, suspended = [], [], [], []
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            _expire_held(cur)
+            cur.execute("SELECT work_order_id, node FROM todo_slot_grants WHERE state IN ('held','bound')")
+            active_rows = cur.fetchall()
+            active_wo = {str(r["work_order_id"]) for r in active_rows}
+            busy_nodes = {r["node"] for r in active_rows}
+            free_nodes = [n for n in SLOT_NODES if n not in busy_nodes]
+            cur.execute("""
+                SELECT w.id, w.name, w.metadata, s.name AS step_name, t.name AS task_name
+                FROM todo_work_orders w
+                JOIN todo_steps s ON s.id = w.step_id
+                JOIN todo_tasks t ON t.id = s.task_id
+                WHERE w.status = 'done_proposed'
+                ORDER BY w.updated_at ASC""")
+            for r in cur.fetchall():
+                meta = _meta_of(r)
+                comp = meta.get("completion") or {}
+                entry = {"kind": "work_order", "id": str(r["id"]), "name": r["name"],
+                         "step_name": r["step_name"], "task_name": r["task_name"]}
+                probe_pending = False
+                if comp.get("probe_id"):
+                    pr = meta.get("probe_result") or {}
+                    pc = meta.get("probe_confirm") or {}
+                    probe_pending = not (
+                        pr.get("probe_id") == comp["probe_id"]
+                        and pr.get("completion_at") == comp.get("at")
+                        and pc.get("completion_at") == comp.get("at")
+                        and pc.get("digest") == pr.get("digest"))
+                if not meta.get("accepted_at"):
+                    entry["stage"] = "acceptance"
+                    if probe_pending:
+                        entry["probe_pending"] = True
+                    closures_owed.append(entry)
+                elif probe_pending:
+                    entry["stage"] = "probe"
+                    mechanical_waits.append(entry)
+                else:
+                    entry["stage"] = "validation"
+                    closures_owed.append(entry)
+            for kind, table in (("step", "todo_steps"), ("task", "todo_tasks"), ("project", "todo_projects")):
+                cur.execute(f"SELECT id, name FROM {table} WHERE status = 'done_proposed' ORDER BY updated_at ASC")
+                for r in cur.fetchall():
+                    closures_owed.append({"kind": kind, "id": str(r["id"]), "name": r["name"], "stage": "validation"})
+            cur.execute("""
+                SELECT s.id, s.name FROM todo_steps s
+                WHERE s.status IN ('open','in_progress')
+                  AND EXISTS (SELECT 1 FROM todo_work_orders w WHERE w.step_id = s.id)
+                  AND NOT EXISTS (SELECT 1 FROM todo_work_orders w WHERE w.step_id = s.id AND w.status NOT IN ('done','cancelled'))
+                ORDER BY s.updated_at ASC""")
+            for r in cur.fetchall():
+                closures_owed.append({"kind": "step", "id": str(r["id"]), "name": r["name"], "stage": "propose"})
+            cur.execute("""
+                SELECT t.id, t.name FROM todo_tasks t
+                WHERE t.status IN ('open','in_progress')
+                  AND EXISTS (SELECT 1 FROM todo_steps s WHERE s.task_id = t.id)
+                  AND NOT EXISTS (SELECT 1 FROM todo_steps s WHERE s.task_id = t.id AND s.status NOT IN ('done','cancelled'))
+                ORDER BY t.updated_at ASC""")
+            for r in cur.fetchall():
+                closures_owed.append({"kind": "task", "id": str(r["id"]), "name": r["name"], "stage": "propose"})
+            cur.execute("""
+                SELECT p.id, p.name FROM todo_projects p
+                WHERE p.status IN ('open','in_progress')
+                  AND EXISTS (SELECT 1 FROM todo_tasks t WHERE t.project_id = p.id)
+                  AND NOT EXISTS (SELECT 1 FROM todo_tasks t WHERE t.project_id = p.id AND t.status NOT IN ('done','cancelled'))
+                ORDER BY p.updated_at ASC""")
+            for r in cur.fetchall():
+                closures_owed.append({"kind": "project", "id": str(r["id"]), "name": r["name"], "stage": "propose"})
+            cur.execute("""
+                SELECT w.id, w.name, w.subagent_session_id, s.name AS step_name, t.name AS task_name
+                FROM todo_work_orders w
+                JOIN todo_steps s ON s.id = w.step_id
+                JOIN todo_tasks t ON t.id = s.task_id
+                WHERE w.status = 'in_progress'
+                ORDER BY w.updated_at ASC""")
+            for r in cur.fetchall():
+                wid = str(r["id"])
+                if wid in active_wo:
+                    continue
+                cur.execute("SELECT state, release_reason FROM todo_slot_grants WHERE work_order_id = %s ORDER BY created_at DESC LIMIT 1", (wid,))
+                g = cur.fetchone()
+                entry = {"kind": "work_order", "id": wid, "name": r["name"],
+                         "step_name": r["step_name"], "task_name": r["task_name"],
+                         "session_id": r["subagent_session_id"]}
+                reason = (g or {}).get("release_reason") or ""
+                if g and "quiet" in reason:
+                    entry["reason"] = "worker session suspended or stalled (grant released on quiet)"
+                    suspended.append(entry)
+                else:
+                    if g is None:
+                        entry["reason"] = "in progress with no grant history"
+                    elif "provider_mismatch" in reason:
+                        entry["reason"] = "grant released for provider mismatch; worker may still be running grantless"
+                    elif "session finished" in reason:
+                        entry["reason"] = "worker session finished; order never closed (a rejected order lands here: cancel it and supersede)"
+                    elif "not found in store" in reason:
+                        entry["reason"] = "worker session absent from the store"
+                    else:
+                        entry["reason"] = f"no active grant (latest grant state {g['state']}, release reason: {reason or 'none'})"
+                    decision_owed.append(entry)
+            for kind, table in (("step", "todo_steps"), ("task", "todo_tasks")):
+                cur.execute(f"SELECT id, name, depends_on FROM {table} WHERE status NOT IN ('done','cancelled')")
+                for r in cur.fetchall():
+                    deps = r.get("depends_on") or []
+                    if isinstance(deps, str):
+                        deps = json.loads(deps)
+                    if not deps:
+                        continue
+                    cur.execute(f"SELECT COUNT(*) AS n FROM {table} WHERE id::text = ANY(%s) AND status = 'cancelled'", ([str(d) for d in deps],))
+                    if cur.fetchone()["n"]:
+                        decision_owed.append({"kind": kind, "id": str(r["id"]), "name": r["name"],
+                                              "reason": "a dependency is cancelled; this element can never become ready"})
+    return {"dispatch": dispatch, "closures_owed": closures_owed,
+            "decision_owed": decision_owed, "suspended": suspended,
+            "mechanical_waits": mechanical_waits, "free_nodes": free_nodes}
+
+
 @mcp.tool(name="todo.propose_step_done")
 @call_token
 def propose_step_done(step_id: str, reason: Optional[str] = None, expected_revision: Optional[int] = None, token: Optional[str] = None):
@@ -1426,6 +1579,7 @@ def propose_step_done(step_id: str, reason: Optional[str] = None, expected_revis
     step = get_entity("step", step_id)
     check_revision("step", step_id, expected_revision)
     guarded("propose_step_done", "step", step_id, {"reason": reason})
+    closed_without_orders = False
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT status FROM todo_work_orders WHERE step_id=%s", (step_id,))
@@ -1441,10 +1595,12 @@ def propose_step_done(step_id: str, reason: Optional[str] = None, expected_revis
                             ("step", step_id, "step_owner", f"closure proposed without work orders: {reason}"))
                 cur.execute("UPDATE todo_steps SET status='done_proposed', revision=revision+1, updated_at=now() WHERE id=%s", (step_id,))
                 write_transition(conn, "step", step_id, step["status"], "done_proposed", "step_owner")
-                return {"ok": True, "next_ready": _next_ready()}
+                closed_without_orders = True
             for o in orders:
                 if o["status"] not in ("done", "cancelled"):
                     raise ValueError("not all work orders done or cancelled")
+    if closed_without_orders:
+        return {"ok": True, "next_ready": _next_ready()}
     check_status("step", step_id, "in_progress")
     with get_conn() as conn:
         with conn.cursor() as cur:
@@ -1541,6 +1697,10 @@ def validate_done(entity_type: str, entity_id: str, expected_revision: Optional[
                 orders = cur.fetchall()
                 if not all(o["status"] in ("done", "cancelled") for o in orders):
                     raise ValueError("step validation failed: not all work orders done or cancelled")
+    if entity_type in ("task", "project"):
+        children = get_children(entity_type, entity_id)
+        if not all(c["status"] in ("done", "cancelled") for c in children):
+            raise ValueError("validation failed: not all children done or cancelled")
     if not dependencies_done(entity_type, entity_id):
         raise ValueError("dependencies not done")
     with get_conn() as conn:
@@ -1575,8 +1735,43 @@ def _grant_row(r):
             out[k] = out[k].isoformat()
     return out
 
+def _live_provider(cur, node):
+    """The provider the node's endpoint is serving now, from
+    todo_node_live; the built-in default when no live row exists."""
+    cur.execute("SELECT provider_id FROM todo_node_live WHERE node=%s", (node,))
+    r = cur.fetchone()
+    return r["provider_id"] if r else SLOT_PROVIDERS[node]
+
+
+def _live_model(cur, node):
+    cur.execute("SELECT model FROM todo_node_live WHERE node=%s", (node,))
+    r = cur.fetchone()
+    return r["model"] if r else None
+
+
+def _record_denial(entity_type, entity_id, guard, verb, reason, evidence):
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO todo_guard_denials (entity_type, entity_id, guard, verb, reason, evidence) VALUES (%s,%s,%s,%s,%s,%s)",
+                (entity_type, entity_id, guard, verb, reason, json.dumps(evidence)))
+
+
+def _wo_has_unbound_grant_history(work_order_id):
+    """True when an earlier grant for this work order reached a terminal
+    state (expired or released) without ever binding (bound_at IS NULL):
+    a spawn may already exist that the ledger never recorded - the
+    2026-11-30 arm-6 shape (bind skipped, grant expired unbound, blind
+    re-request allocated a different node)."""
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM todo_slot_grants WHERE work_order_id=%s AND bound_at IS NULL AND state IN ('expired','released') LIMIT 1",
+                        (work_order_id,))
+            return cur.fetchone() is not None
+
+
 @mcp.tool(name="todo.request_slot")
-def request_slot(work_order_id: str, mode: str = "dispatch", node: Optional[str] = None, session_id: Optional[str] = None):
+def request_slot(work_order_id: str, mode: str = "dispatch", node: Optional[str] = None, session_id: Optional[str] = None, provider: Optional[str] = None):
     """Ask the tool for a dispatch slot (AGENTS.md 4.3: the tool grants
     the slot). Dispatch mode: the work order must be open, its step's
     dependencies done; returns the least-loaded free node in
@@ -1600,9 +1795,49 @@ def request_slot(work_order_id: str, mode: str = "dispatch", node: Optional[str]
             raise ValueError("resume requires the session's own node (db01/db03/db04)")
         if not session_id:
             raise ValueError("resume requires the paused session_id")
+        registered = order.get("subagent_session_id")
+        if registered and registered != session_id:
+            _record_denial("work_order", work_order_id, "request_slot", "request_slot",
+                           "resume_session_mismatch_work_order_registered_session",
+                           {"work_order_id": work_order_id, "mode": mode,
+                            "registered_session": registered, "attempted_session": session_id})
+            raise ValueError("resume session does not match the work order's registered session")
     if not dependencies_done("step", str(order["step_id"])):
         raise ValueError("step dependencies not done - no slot until they are")
-    candidates = SLOT_NODES if mode == "dispatch" else [node]
+    # request_slot guard for pre-registered subagent_session_id
+    if mode == "dispatch" and order.get("subagent_session_id"):
+        if not node:
+            # record guard denial
+            with get_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO todo_guard_denials (entity_type, entity_id, guard, verb, reason, evidence) VALUES (%s,%s,%s,%s,%s,%s)",
+                        ("work_order", work_order_id, "request_slot", "request_slot", "work_order_has_registered_session_requires_explicit_node", json.dumps({"work_order_id": work_order_id, "mode": mode, "node": node, "registered_session": order.get("subagent_session_id")}))
+                    )
+            raise ValueError("work order has registered subagent session, explicit node required for request_slot")
+        if node not in SLOT_NODES:
+            with get_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO todo_guard_denials (entity_type, entity_id, guard, verb, reason, evidence) VALUES (%s,%s,%s,%s,%s,%s)",
+                        ("work_order", work_order_id, "request_slot", "request_slot", "work_order_has_registered_session_requires_explicit_node", json.dumps({"work_order_id": work_order_id, "mode": mode, "node": node, "registered_session": order.get("subagent_session_id")}))
+                    )
+            raise ValueError("node not valid for work order with registered session")
+        candidates = [node]
+    elif mode == "dispatch" and _wo_has_unbound_grant_history(work_order_id):
+        if not node:
+            _record_denial("work_order", work_order_id, "request_slot", "request_slot",
+                           "work_order_has_unbound_grant_history_requires_explicit_node",
+                           {"work_order_id": work_order_id, "mode": mode, "node": node})
+            raise ValueError("work order has an earlier grant that never bound, explicit node required for request_slot")
+        if node not in SLOT_NODES:
+            _record_denial("work_order", work_order_id, "request_slot", "request_slot",
+                           "work_order_has_unbound_grant_history_requires_explicit_node",
+                           {"work_order_id": work_order_id, "mode": mode, "node": node})
+            raise ValueError("node not valid for work order with unbound grant history")
+        candidates = [node]
+    else:
+        candidates = SLOT_NODES if mode == "dispatch" else [node]
     import psycopg as _pg
     with get_conn() as conn:
         with conn.cursor() as cur:
@@ -1610,6 +1845,16 @@ def request_slot(work_order_id: str, mode: str = "dispatch", node: Optional[str]
             cur.execute("SELECT id FROM todo_slot_grants WHERE work_order_id=%s AND state IN ('held','bound')", (work_order_id,))
             if cur.fetchone():
                 raise ValueError("work order already holds an active grant")
+            if provider:
+                live_map = {c: _live_provider(cur, c) for c in candidates}
+                matching = [c for c in candidates if live_map[c] == provider]
+                if not matching:
+                    _record_denial("work_order", work_order_id, "request_slot", "request_slot",
+                                   "requested_provider_not_live_on_candidate_node",
+                                   {"work_order_id": work_order_id, "mode": mode,
+                                    "requested_provider": provider, "live": live_map})
+                    raise ValueError(f"provider {provider} is not live on {candidates} (live: {live_map}) - refusing to grant a node serving a different model")
+                candidates = matching
             for cand in candidates:
                 try:
                     with conn.transaction():
@@ -1619,9 +1864,11 @@ def request_slot(work_order_id: str, mode: str = "dispatch", node: Optional[str]
                         row = cur.fetchone()
                         row = _grant_row(row)
                         return {"grant_id": row["id"], "grant": row, "node": cand,
-                                "provider": SLOT_PROVIDERS[cand]}
+                                "provider": _live_provider(cur, cand), "model": _live_model(cur, cand)}
                 except _pg.errors.UniqueViolation:
                     continue
+    if provider:
+        return {"slot": None, "reason": f"the node running {provider} is occupied"}
     return {"slot": None, "reason": ("node %s is occupied" % node) if mode == "resume" else "all nodes occupied"}
 
 def _stamp_wo_session(cur, work_order_id, session_id):
@@ -1648,6 +1895,16 @@ def bind_slot(grant_id: str, session_id: str):
             row = cur.fetchone()
             if not row:
                 raise ValueError("grant not found")
+            # bind_slot guard for session mismatch
+            cur.execute("SELECT subagent_session_id FROM todo_work_orders WHERE id=%s", (row["work_order_id"],))
+            wo_row = cur.fetchone()
+            registered_session = wo_row["subagent_session_id"] if wo_row else None
+            if registered_session and registered_session != session_id:
+                _record_denial("work_order", str(row["work_order_id"]), "bind_slot", "bind_slot",
+                               "bind_slot_session_mismatch_work_order_registered_session",
+                               {"grant_id": grant_id, "work_order_id": str(row["work_order_id"]),
+                                "registered_session": registered_session, "attempted_session": session_id})
+                raise ValueError("bind_slot session mismatch: work order has registered session")
             if row["state"] == "bound" and row["session_id"] == session_id:
                 _stamp_wo_session(cur, row["work_order_id"], session_id)
                 return {"ok": True, "grant": _grant_row(row), "idempotent": True}
@@ -1685,6 +1942,158 @@ def list_grants(state: Optional[str] = None):
             else:
                 cur.execute("SELECT * FROM todo_slot_grants ORDER BY created_at DESC LIMIT 100")
             return [_grant_row(r) for r in cur.fetchall()]
+
+@mcp.tool(name="todo.list_models")
+def list_models():
+    """The slot provider registry: every providerID children are
+    spawned with, the node it serves from, and the model it serves.
+    The reconciler's provider cross-check reads this registry first
+    (then the -dbNN suffix rule, then the built-in Glimmer defaults),
+    so a provider registered here is cross-checked from the
+    reconciler's next run - no code edit."""
+    auth = get_auth()
+    if not auth or auth.get("cls") not in ("orchestrator", "validator"):
+        raise PermissionError("orchestrator or validator required")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT p.provider_id, p.node, p.model, p.notes, p.created_at, p.updated_at, (l.provider_id IS NOT NULL) AS live FROM todo_slot_providers p LEFT JOIN todo_node_live l ON l.provider_id = p.provider_id AND l.node = p.node ORDER BY p.provider_id")
+            out = []
+            for r in cur.fetchall():
+                row = dict(r)
+                for k in ("created_at", "updated_at"):
+                    if row.get(k) is not None:
+                        row[k] = row[k].isoformat()
+                out.append(row)
+            return out
+
+
+@mcp.tool(name="todo.add_model")
+def add_model(provider_id: str, node: str, model: Optional[str] = None, notes: Optional[str] = None):
+    """Register (or update) a provider in the slot provider registry:
+    provider_id is the opencode providerID children are spawned with;
+    node is the lab node that provider serves from (db01/db03/db04).
+    Registering a model here is what makes the reconciler's provider
+    cross-check see it - an unregistered provider whose name carries
+    no -dbNN suffix is invisible to the cross-check. Part of bringing
+    a model online (model-switch), not an afterthought."""
+    auth = get_auth()
+    if not auth or auth.get("cls") != "orchestrator":
+        raise PermissionError("orchestrator required")
+    if node not in SLOT_NODES:
+        raise ValueError(f"node must be one of {SLOT_NODES}")
+    if not provider_id or not provider_id.strip():
+        raise ValueError("provider_id required")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT node FROM todo_slot_providers WHERE provider_id = %s", (provider_id.strip(),))
+            existing = cur.fetchone()
+            if existing and existing["node"] != node:
+                raise ValueError(f"provider {provider_id.strip()} is registered to {existing['node']}, not {node} - remove it first if it is really moving nodes (todo.remove_model)")
+            cur.execute("""
+                INSERT INTO todo_slot_providers (provider_id, node, model, notes)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (provider_id) DO UPDATE SET node = EXCLUDED.node, model = EXCLUDED.model, notes = EXCLUDED.notes, updated_at = now()
+                RETURNING provider_id, node, model, notes, created_at, updated_at""",
+                (provider_id.strip(), node, model, notes))
+            row = dict(cur.fetchone())
+            for k in ("created_at", "updated_at"):
+                if row.get(k) is not None:
+                    row[k] = row[k].isoformat()
+            return {"ok": True, "model": row}
+
+
+@mcp.tool(name="todo.remove_model")
+def remove_model(provider_id: str):
+    """Remove a provider from the slot provider registry; the
+    reconciler stops cross-checking it from its next run (the -dbNN
+    suffix rule and the built-in defaults still apply). Returns the
+    removed row. An unknown provider_id is an error, so a typo never
+    passes silently."""
+    auth = get_auth()
+    if not auth or auth.get("cls") != "orchestrator":
+        raise PermissionError("orchestrator required")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT node FROM todo_node_live WHERE provider_id = %s", (provider_id,))
+            live_row = cur.fetchone()
+            if live_row:
+                raise ValueError(f"provider {provider_id} is the live provider on {live_row['node']} - switch that node to another provider first (todo.switch_model)")
+            cur.execute("DELETE FROM todo_slot_providers WHERE provider_id = %s RETURNING provider_id, node, model", (provider_id,))
+            row = cur.fetchone()
+            if not row:
+                raise ValueError(f"provider not registered: {provider_id}")
+            return {"ok": True, "removed": dict(row)}
+
+
+@mcp.tool(name="todo.switch_model")
+def switch_model(node: str, provider_id: str, model: Optional[str] = None, notes: Optional[str] = None):
+    """Switch a node's live model in ONE call: registers the provider
+    on that node if it is not registered yet and makes it the node's
+    live provider (todo_node_live), atomically, returning the previous
+    and the new live rows. This is the model-switch workflow's switch
+    step: call it after the endpoint serves the new model and
+    verifies, and again with the previous provider on a rollback -
+    the record never claims a model the endpoint is not serving.
+    From the moment this lands, request_slot answers with the new
+    live provider and refuses callers naming a different one. A
+    provider registered to a DIFFERENT node is refused - fix the
+    registry first (todo.add_model / todo.remove_model)."""
+    auth = get_auth()
+    if not auth or auth.get("cls") != "orchestrator":
+        raise PermissionError("orchestrator required")
+    if node not in SLOT_NODES:
+        raise ValueError(f"node must be one of {SLOT_NODES}")
+    if not provider_id or not provider_id.strip():
+        raise ValueError("provider_id required")
+    provider_id = provider_id.strip()
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT node, provider_id, model, updated_at FROM todo_node_live WHERE node = %s", (node,))
+            prev = cur.fetchone()
+            prev = dict(prev) if prev else None
+            if prev and prev.get("updated_at") is not None:
+                prev["updated_at"] = prev["updated_at"].isoformat()
+            cur.execute("SELECT node FROM todo_slot_providers WHERE provider_id = %s", (provider_id,))
+            reg = cur.fetchone()
+            if reg and reg["node"] != node:
+                raise ValueError(f"provider {provider_id} is registered to {reg['node']}, not {node} - fix the registry first (todo.add_model / todo.remove_model)")
+            cur.execute("""
+                INSERT INTO todo_slot_providers (provider_id, node, model, notes)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (provider_id) DO UPDATE SET model = EXCLUDED.model, notes = EXCLUDED.notes, updated_at = now()""",
+                (provider_id, node, model, notes))
+            cur.execute("""
+                INSERT INTO todo_node_live (node, provider_id, model)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (node) DO UPDATE SET provider_id = EXCLUDED.provider_id, model = EXCLUDED.model, updated_at = now()
+                RETURNING node, provider_id, model, updated_at""",
+                (node, provider_id, model))
+            row = dict(cur.fetchone())
+            if row.get("updated_at") is not None:
+                row["updated_at"] = row["updated_at"].isoformat()
+            return {"ok": True, "node": node, "previous": prev, "live": row}
+
+
+@mcp.tool(name="todo.live_models")
+def live_models():
+    """What is running where: the live provider and model per node,
+    from todo_node_live. The dispatch-facing view of the registry -
+    list_models shows every registered provider, this shows the ones
+    actually serving."""
+    auth = get_auth()
+    if not auth or auth.get("cls") not in ("orchestrator", "validator"):
+        raise PermissionError("orchestrator or validator required")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT node, provider_id, model, updated_at FROM todo_node_live ORDER BY node")
+            out = []
+            for r in cur.fetchall():
+                row = dict(r)
+                if row.get("updated_at") is not None:
+                    row["updated_at"] = row["updated_at"].isoformat()
+                out.append(row)
+            return out
+
 
 @mcp.tool(name="todo.record_probe")
 def record_probe(work_order_id: str, probe_id: Optional[str], digest: str,
