@@ -12,7 +12,7 @@ the shipped files are the lab's own — adjust them to your site.
 | `kurisu-postgres-creds` | `brains-containment` | `username`, `password` | Postgres + todo server |
 | `kurisu-todo-creds` | `brains-containment` | `token-secret` | todo server (HMAC signing key for class tokens) |
 | `hindsight-secrets` | `brains-containment` | `tenant-api-key` | filtering proxy clients (the agent's `{env:HINDSIGHT_TENANT_KEY}`) |
-| `kurisu-mail-creds` | `brains-containment` | account password | Chronoa watchdog's mail alert |
+| `kurisu-mail-creds` | `brains-containment` | `username`, `password` | mail tool (JMAP login); Chronoa watchdog's mail alert |
 
 The orchestrator's own todo token is minted from `token-secret`'s signing
 key; in `opencode.example.json` it is the `CHANGE_ME` value.
@@ -30,7 +30,15 @@ key; in `opencode.example.json` it is the `CHANGE_ME` value.
    `python3 todo-tool/tests/battery_v4.py <todo-mcp-base-url> <token-secret>`
    — 77/77 at publication.
 
-## 3. VM-local services (systemd user units)
+## 3. Mail (mail tool)
+
+Build the code ConfigMap from `mail-tool/server.py` (named
+`kurisu-mail-code`) and apply `mail-tool/manifests/kurisu-mail-deployment.yaml`
++ `kurisu-mail-service.yaml`. The server talks JMAP to the lab's Stalwart
+mail server (`MAIL_JMAP_URL`; credentials from the `kurisu-mail-creds`
+Secret) and serves MCP on port 8002, cluster-internal only.
+
+## 4. VM-local services (systemd user units)
 
 - `todo-tool/todo_executor.py` + `todo-tool/systemd/todo-executor.service`:
   polls the board for `done_proposed` work orders carrying a probe spec,
@@ -45,7 +53,7 @@ key; in `opencode.example.json` it is the `CHANGE_ME` value.
   Hindsight MCP endpoint, refuses the destructive trio everywhere and all
   write verbs on the `chronoa-singlebank` path.
 
-## 4. The agent
+## 5. The agent
 
 1. Place `behaviors/AGENTS.md` in the agent's home, the prompts from
    `behaviors/agents/` and skills from `behaviors/skills/` where the
@@ -54,7 +62,7 @@ key; in `opencode.example.json` it is the `CHANGE_ME` value.
 2. Launch opencode in a tmux session. The config's per-bank hindsight
    entries appear in the MCP panel once connected.
 
-## 5. The backstop
+## 6. The backstop
 
 Install `heartbeat/kurisu-heartbeat.sh` to `/usr/local/bin/` and enable
 the **system** units in `heartbeat/systemd/` (10-minute ticks). The
@@ -62,7 +70,7 @@ heartbeat is a backstop: it wakes an idle orchestrator when the board
 holds work; it carries no authority and changes nothing about what the
 agent may do.
 
-## 6. Chronoa (optional)
+## 7. Chronoa (optional)
 
 `chronoa/chronoa_curated_proxy.py` runs beside the weekly runner
 (127.0.0.1:8891, single bank, read-write, trio refused);

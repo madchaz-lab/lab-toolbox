@@ -1,0 +1,55 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kurisu-mail
+  namespace: brains-containment
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kurisu-mail
+  template:
+    metadata:
+      labels:
+        app: kurisu-mail
+    spec:
+      containers:
+      - name: kurisu-mail
+        image: python:3.11-slim
+        imagePullPolicy: IfNotPresent
+        command:
+        - sh
+        - -c
+        - pip install --no-cache-dir fastmcp==4.2.0 requests && python /app/server.py
+        ports:
+        - containerPort: 8002
+        env:
+        - name: MAIL_JMAP_URL
+          value: "http://192.168.27.210:8080/jmap/"
+        - name: MAIL_USER
+          valueFrom:
+            secretKeyRef:
+              name: kurisu-mail-creds
+              key: username
+        - name: MAIL_PASS
+          valueFrom:
+            secretKeyRef:
+              name: kurisu-mail-creds
+              key: password
+        - name: MAIL_PORT
+          value: "8002"
+        volumeMounts:
+        - name: code
+          mountPath: /app
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "128Mi"
+          limits:
+            cpu: "500m"
+            memory: "512Mi"
+      volumes:
+      - name: code
+        configMap:
+          name: kurisu-mail-code
+          defaultMode: 0644
