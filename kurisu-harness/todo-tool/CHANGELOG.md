@@ -5,6 +5,141 @@ mirrored harness surfaces. The live deployment runs from
 ~/projects/kurisu-todo on the orchestrator's VM; this directory is its
 published mirror. Entries before 2026-11-30 live in the git history.
 
+## 2026-12-02 - OOM fix: stateless MCP transport
+
+Diagnosed the live deployment's `OOMKilled`/exit-137 loop (56 restarts in
+23 h at the 1 GiB limit). Postgres and the query path were innocent.
+
+### Cause
+`StreamableHTTPServerTransport` / MCP-session accumulation. The TUI board
+client (`kurisu-todo-rightpane:src/tui.tsx`) declared `let session = null`
+*inside* `mcpCall()`, so each of its two calls per 20 s refresh performed a
+fresh `initialize` and never issued `DELETE`. Stateful sessions live until
+`session_idle_timeout` (default 1800 s), so the pod held ~27 new sessions a
+minute (10 -> 118 in four minutes, monotonic, none released), each with a
+`CancelScope`, a `Task`, a memory-object-stream pair and its
+`SessionMessage`s. Anon memory climbed ~45 MB/min.
+
+Instrumentation notes, so nobody repeats them: `tracemalloc` showed a flat
+Python heap and made the pod OOM faster; the retention is glibc arena growth
+around transport scaffolding (`mallinfo2` arena 40 -> 65 MB). A `gc` object
+census of `StreamableHTTPServerTransport` is the right instrument, and
+`container_memory_working_set_bytes` is unusable for these pods (double
+counted, reported 1.6-2.3 GB against a 1 GiB limit) - read
+`/sys/fs/cgroup/memory.current` inside the pod instead.
+
+### server.py
+- `mcp.run(..., json_response=True, stateless_http=True)`. Stateless mode
+  terminates the transport per request, so nothing survives a call and no
+  `mcp-session-id` is required or returned.
+- `json_response=True` was tried first and did not change the slope; kept
+  because it is cheaper than SSE.
+
+### Deployment shape (live, not in these manifests)
+- Dependencies are baked into a cluster-local image `kurisu-todo-runtime:1.0`
+  (built from `requirements.txt`, `docker build --provenance=false
+  --sbom=false`, imported with `ctr -n k8s.io images import` on all four
+  nodes) and the container runs `command: ["python", "/app/server.py"]`, so
+  python is PID 1 and receives SIGTERM; no `pip install` at start.
+- `kurisu-postgres`: `-c shared_buffers=256MB -c max_connections=50` and a
+  1 GiB memory limit. RSS 66 MB, 12 MB database.
+- Verified after the fix: with the same 34-51 `POST /mcp` per 30 s, pod anon
+  memory held at 130-135 MB for the whole observation window, restart count 0.
+
+## 2026-11-30 (late evening) - hard mechanical hold
+
+Directed by madchaz the same night, after the bake-off's arm-1 download
+work order was observed standing as next_ready's dispatch head: the
+program's pause lived only in instructions, and the tool kept offering
+the work. She followed her instructions; the tool grew the missing
+mechanism instead (madchaz: a hard mechanical rule in the tool, not
+soft behavior).
+
+### server.py (sha256 a613e6e0...)
+- todo.set_hold(reason, task_id | project_id) / todo.clear_hold -
+  orchestrator class, madchaz's word, recorded with who/when. The hold
+  lives in the target's metadata; a task is held by its own hold or by
+  inheriting its project's.
+- Enforcement: _next_ready partitions held work into its held list with
+  the hold reason (work orders, steps, and the L1 pre-scan alike);
+  create_work_order, request_slot and start_work_order refuse held
+  work (the two dispatch verbs record a task_held guard denial).
+  Closures are never blocked - held work can always be accepted,
+  validated, or cancelled. board_view task nodes carry the hold and
+  its scope.
+- Applied the same night: all nine tasks of model-test-program-
+  2026-11-30 (seven arms + the bake-off parent) held with the reason
+  "bake-off paused by madchaz 2026-11-30 - no downloads, switches, or
+  dispatches until he reopens the program". Verified live: the five
+  download orders moved from dispatch head to the held list, the
+  dispatch head became the grant-safety-fix step, and the arm-7
+  acceptance stayed in closures_owed. Drill: 15/15 on a scratch
+  project; the Phase 4 / 4b / 5 suites re-ran green (14/14, L1 fix,
+  4/4).
+
+## 2026-11-30 (evening) - tooling update: catalog, requirements, levels, cluster mode, db04 tenancy
+
+Directed by madchaz (design rulings in-session, 2026-11-30) and executed
+by Muse while the orchestrator was stopped for the surgery: her Hindsight
+judgment operations moved to db04 (separate change, recorded in the
+manifests), and the todo tool grew the four mechanisms below. Every phase
+was drill-tested against the live store before the next began
+(15 catalog checks, 12 requirement/placement checks, 14 level/mode
+checks, 4 pool checks). The orchestrator's AGENTS.md tenancy rules and
+the Chronoa template follow through her behavior-change workflow after
+her return; this entry is the tool side only.
+
+### server.py (sha256 6ebd28c1...)
+- Model catalog (migration model-catalog-2026-11-30): todo_models
+  generalizes the provider registry to any model kind (kind is an open
+  string); each model carries capabilities (tags), a use note, and a
+  serving record. todo_capability_tags is the reference table: a tag is
+  born only inside add_model with its long description in the same act,
+  is valid only while a model carries it, and on last detach becomes
+  retired - description preserved, short text reserved forever.
+  todo_slot_providers is now a VIEW over the catalog. New verbs:
+  list_capabilities; add_model / remove_model extended accordingly.
+- Per-step model_requirement + placement (step metadata, snapshotted
+  at instantiation): a small grammar (any | provider: | model: |
+  family: | kind: | capability: | use: | not_provider: | not_family:),
+  validated at template registration and create_step. request_slot
+  reads both FROM THE BOARD: grant candidates are filtered by the
+  requirement; tenant:<node> steps are answered grant-free after the
+  tenant node's live model is checked, and start_work_order exempts
+  them from the bound-grant rule. _next_ready partitions ready work
+  into dispatchable vs held - every held item named WITH its reason.
+- Five priority levels, computed at read time (never stored): declared
+  level (task metadata, else template default, else L3); a due window
+  promotes to L2 (L1 exempt); aging promotes one level past per-level
+  thresholds (L4: 7d, L3: 3d); dependency inheritance drops a task's
+  effective level to its most urgent live waiter. next_ready orders
+  dispatchable work by effective level, then FIFO; L1 never enters
+  the dispatch bucket (surfaced as level1_orchestrator); board_view
+  task nodes carry level / level_base / level_why.
+- Cluster mode as a tool verb (migration cluster-mode-2026-11-30):
+  todo_settings holds heating | economy, set by todo.set_cluster_mode
+  on madchaz's word, read by todo.get_cluster_mode and named in every
+  next_ready answer. The mode gate reads the BASE level: L5 background
+  work is held in Economy, and neither aging nor inheritance lifts it.
+  Template defaults assigned on the latest versions: programming-build
+  and peers L3; board-hygiene and research-curation L4.
+- Grant pool is db01/db03 only: SLOT_NODES drops db04, which is now a
+  tenant node (orchestrator seat, Hindsight judgment ops, Chronoa),
+  Glimmer-pinned; switch_model refuses db04 structurally (landed with
+  the catalog). add_model still accepts any real node for kind=llm -
+  catalog registration records existence; pool membership is separate.
+- model-switch template v3: premise (f) is computed from the catalog
+  against the program's board-declared requirement; db04's exclusion
+  is written as the structural tenant rule; the per-family build
+  flavors are retired in favor of the single pinned lab build
+  (llama.cpp db503b8, pinned by digest + PVC binary + LD_LIBRARY_PATH
+  in the stored manifests the same evening).
+
+### skills/todo-tool.md
+- Verb table and sections 5-7 updated for the catalog, requirements
+  and placement, levels and the cluster mode, the two-node pool, and
+  the new error shapes.
+
 ## 2026-11-30 - grant safety, model registry, turn-end check
 
 Directed by madchaz after the arm-6 grant mismatch (a worker running on

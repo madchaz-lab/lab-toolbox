@@ -98,6 +98,29 @@ MIGRATIONS = [
         "CREATE TABLE IF NOT EXISTS todo_node_live (node text PRIMARY KEY, provider_id text NOT NULL, model text, updated_at timestamptz NOT NULL DEFAULT now())",
         "INSERT INTO todo_node_live (node, provider_id, model) VALUES ('db01','glimmer-db01','Muse-Glimmer-30B-KQuant-Dynamic-Q4_K_XL'), ('db03','glimmer-db03','Muse-Glimmer-30B-KQuant-Dynamic-Q4_K_XL'), ('db04','glimmer-db04','Muse-Glimmer-30B-KQuant-Dynamic-Q4_K_XL') ON CONFLICT (node) DO NOTHING",
      ]),
+    ("model-catalog-2026-11-30",
+     "Model catalog + capability tag table (madchaz design, 2026-11-30): todo_models generalizes the provider registry to any model kind (kind is an open string, never an enum); each model carries capabilities (tags), a use note (what the lab uses it for), and a serving record (where it runs, switch mechanism, switch cost) as data. todo_capability_tags is the reference table: a tag is born only inside add_model with its long description, is valid only while at least one model carries it, and on last detach becomes retired - description preserved, short text reserved forever (revivable only by the same capability, never redefinable). Existing providers copied into the catalog as kind=llm with the llm-text tag.",
+     [
+        "CREATE TABLE IF NOT EXISTS todo_models (model_id text PRIMARY KEY, kind text NOT NULL, node text, model text, capabilities text[] NOT NULL DEFAULT '{}', use_note text, serving jsonb NOT NULL DEFAULT '{}'::jsonb, notes text, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now())",
+        "CREATE TABLE IF NOT EXISTS todo_capability_tags (tag text PRIMARY KEY, description text NOT NULL, born_with text, retired_at timestamptz, created_at timestamptz NOT NULL DEFAULT now())",
+        "INSERT INTO todo_capability_tags (tag, description, born_with) VALUES ('llm-text', 'Large language model text generation over an OpenAI-compatible chat endpoint: text/messages in, text out. Covers the orchestrator and worker LLM seats (Glimmer and the bake-off candidate models).', 'glimmer-db01') ON CONFLICT (tag) DO NOTHING",
+        "INSERT INTO todo_models (model_id, kind, node, model, capabilities, use_note, serving, notes) SELECT provider_id, 'llm', node, model, ARRAY['llm-text'], CASE provider_id WHEN 'glimmer-db04' THEN 'Orchestrator endpoint: Kurisu''s own seat, Glimmer-pinned by tenancy (also Hindsight judgment ops + Chronoa).' ELSE 'Worker-pool LLM endpoint; bake-off arm models rotate here via the model-switch workflow.' END, '{\"mechanism\": \"llama-deployment\", \"switch_cost\": \"restart\"}'::jsonb, notes FROM todo_slot_providers ON CONFLICT (model_id) DO NOTHING",
+        "DROP TABLE todo_slot_providers",
+        "CREATE VIEW todo_slot_providers AS SELECT model_id AS provider_id, node, model, notes, created_at, updated_at FROM todo_models WHERE kind = 'llm' AND node IS NOT NULL",
+     ]),
+    ("cluster-mode-2026-11-30",
+     "Cluster mode record (madchaz design, 2026-11-30): todo_settings holds the cluster mode (heating | economy) as data the tool reads at dispatch time; set by madchaz's word through todo.set_cluster_mode. Heating releases L5 background work; Economy holds it - and neither aging nor dependency inheritance lifts that gate. Seeded heating: the lab's standing state (Heating until outside temp above 15C).",
+     [
+        "CREATE TABLE IF NOT EXISTS todo_settings (key TEXT PRIMARY KEY, value JSONB NOT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_by TEXT)",
+        "INSERT INTO todo_settings (key, value, updated_by) VALUES ('cluster_mode', '\"heating\"', 'migration: lab state at build time (Heating until outside temp above 15C)') ON CONFLICT (key) DO NOTHING",
+     ]),
+    ("fill-getback-2026-12-01",
+     "L5 fill + get-back (madchaz design, 2026-12-01, implemented by Muse under his direct instruction while Kurisu worked): todo_slot_grants.grant_class (firm | fill - grants issued for L5 chunk dispatches in Heating are revocable fill at chunk boundaries; everything else is firm; DEFAULT 'firm' so all pre-existing grants and behavior are unchanged). todo_slot_requests is the get-back hold: when a non-L5 dispatch is blocked ONLY by fill grants or by an in-progress model switch, request_slot queues a slot request instead of returning a bare refusal, and the reconciler fulfills it (todo.fulfill_slot_request) and pokes the orchestrator when the node frees. One queued request per work order (partial unique index).",
+     [
+        "ALTER TABLE todo_slot_grants ADD COLUMN IF NOT EXISTS grant_class text NOT NULL DEFAULT 'firm'",
+        "CREATE TABLE IF NOT EXISTS todo_slot_requests (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), work_order_id uuid NOT NULL, node text, blocker text NOT NULL, expected_minutes integer, state text NOT NULL DEFAULT 'queued', grant_id uuid, poked_at timestamptz, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now())",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_slot_requests_queued_wo ON todo_slot_requests (work_order_id) WHERE state = 'queued'",
+     ]),
 ]
 
 def run_migrations():
@@ -437,6 +460,7 @@ def create_template(name: str, step_dag: List[Dict[str, Any]], description: Opti
     if not auth or auth.get("cls") != "orchestrator":
         raise PermissionError("orchestrator required")
     validate_dag(step_dag)
+    validate_step_requirements(step_dag)
     if get_template_row(name):
         raise ValueError(f"template already exists: {name} (add a new version instead)")
     with get_conn() as conn:
@@ -456,6 +480,7 @@ def add_template_version(name: str, step_dag: List[Dict[str, Any]], metadata: Op
     if not auth or auth.get("cls") != "orchestrator":
         raise PermissionError("orchestrator required")
     validate_dag(step_dag)
+    validate_step_requirements(step_dag)
     tpl = get_template_row(name)
     if not tpl:
         raise ValueError(f"template not found: {name}")
@@ -499,7 +524,7 @@ def get_template(name: str, version: Optional[int] = None):
     return {"name": name, "version": ver["version"], "step_dag": dag, "metadata": vmeta}
 
 @mcp.tool(name="todo.instantiate_task")
-def instantiate_task(project_id: str, template_name: str, name: str, version: Optional[int] = None, bank_id: Optional[str] = None):
+def instantiate_task(project_id: str, template_name: str, name: str, version: Optional[int] = None, bank_id: Optional[str] = None, due_at: Optional[str] = None):
     auth = get_auth()
     if not auth or auth.get("cls") != "orchestrator":
         raise PermissionError("orchestrator required")
@@ -521,6 +546,8 @@ def instantiate_task(project_id: str, template_name: str, name: str, version: Op
         audit_required = (template_name == "programming-build")
     meta = {"template": template_name, "template_version": ver["version"], "deviations": [],
             "template_metadata": vmeta, "audit_required": bool(audit_required)}
+    if due_at:
+        meta["due_at"] = due_at
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -530,6 +557,14 @@ def instantiate_task(project_id: str, template_name: str, name: str, version: Op
             key_to_id = {}
             for idx, s in enumerate(dag):
                 smeta = {"agent": s["owner"], "key": s["key"], "acceptance": s["acceptance"], "template_step": True}
+                if s.get("model_requirement"):
+                    smeta["model_requirement"] = s["model_requirement"]
+                if s.get("placement"):
+                    smeta["placement"] = s["placement"]
+                if s.get("max_duration_minutes"):
+                    smeta["max_duration_minutes"] = int(s["max_duration_minutes"])
+                if s.get("switch_step"):
+                    smeta["switch_step"] = True
                 cur.execute(
                     "INSERT INTO todo_steps (task_id, name, order_idx, status, depends_on, metadata) VALUES (%s,%s,%s,'open','{}',%s) RETURNING id",
                     (task_id, s["name"], idx, json.dumps(smeta)))
@@ -559,7 +594,7 @@ def create_project(name: str, description: Optional[str] = None, bank_id: Option
     return {"id": str(pid)}
 
 @mcp.tool(name="todo.create_task_instance")
-def create_task_instance(project_id: str, name: str, bank_id: Optional[str] = None, depends_on: Optional[List[str]] = None):
+def create_task_instance(project_id: str, name: str, bank_id: Optional[str] = None, depends_on: Optional[List[str]] = None, level: Optional[int] = None, due_at: Optional[str] = None):
     """An ad-hoc task (instance with no template). For templated work, use
     todo.instantiate_task so the instance carries its template stamp."""
     auth = get_auth()
@@ -567,16 +602,23 @@ def create_task_instance(project_id: str, name: str, bank_id: Optional[str] = No
         raise PermissionError("orchestrator required")
     depends_on = depends_on or []
     validate_depends_on("task", depends_on)
+    if level is not None and int(level) not in (1, 2, 3, 4, 5):
+        raise ValueError("level must be 1-5 (L1 is reserved for madchaz's live short requests; design ideas are L4)")
+    meta = {}
+    if level is not None:
+        meta["level"] = int(level)
+    if due_at:
+        meta["due_at"] = due_at
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO todo_tasks (project_id, name, bank_id, status, depends_on) VALUES (%s,%s,%s,'open',%s) RETURNING id",
-                (project_id, name, bank_id, depends_on))
+                "INSERT INTO todo_tasks (project_id, name, bank_id, status, depends_on, metadata) VALUES (%s,%s,%s,'open',%s,%s) RETURNING id",
+                (project_id, name, bank_id, depends_on, json.dumps(meta)))
             tid = cur.fetchone()["id"]
     return {"id": str(tid)}
 
 @mcp.tool(name="todo.create_step")
-def create_step(task_id: str, name: str, order_idx: int = 0, depends_on: Optional[List[str]] = None, agent: Optional[str] = None, key: Optional[str] = None):
+def create_step(task_id: str, name: str, order_idx: int = 0, depends_on: Optional[List[str]] = None, agent: Optional[str] = None, key: Optional[str] = None, model_requirement: Optional[str] = None, placement: Optional[str] = None, max_duration_minutes: Optional[int] = None):
     auth = get_auth()
     if not auth or auth.get("cls") != "orchestrator":
         raise PermissionError("orchestrator required")
@@ -589,11 +631,30 @@ def create_step(task_id: str, name: str, order_idx: int = 0, depends_on: Optiona
                 for r in cur.fetchall():
                     if _meta_of(r).get("key") == key:
                         raise ValueError(f"step key '{key}' already exists on a live step of this task")
+    if model_requirement or placement:
+        validate_step_requirements([{"key": key, "name": name,
+                                     "model_requirement": model_requirement,
+                                     "placement": placement}])
     meta = {}
     if agent:
         meta["agent"] = agent
     if key:
         meta["key"] = key
+    if model_requirement:
+        meta["model_requirement"] = model_requirement
+    if placement:
+        meta["placement"] = placement
+    if max_duration_minutes is not None:
+        # Declared chunk bound (2026-12-01 fill design): an L5 step is
+        # fill-eligible only with one; the get-back hold's expected
+        # bound is computed from it. Stored as step metadata.
+        try:
+            md = int(max_duration_minutes)
+        except (TypeError, ValueError):
+            raise ValueError("max_duration_minutes must be a positive integer")
+        if md <= 0:
+            raise ValueError("max_duration_minutes must be a positive integer")
+        meta["max_duration_minutes"] = md
     metadata = json.dumps(meta) if meta else "{}"
     with get_conn() as conn:
         with conn.cursor() as cur:
@@ -613,6 +674,39 @@ def create_step(task_id: str, name: str, order_idx: int = 0, depends_on: Optiona
         update_metadata("task", task_id, {"deviations": deviations})
     return {"id": str(sid)}
 
+def _guard_cancel_work_order(work_order_id, force):
+    """Cancel-with-grant guard (2026-12-01, the arm-1 orphan fix): a
+    work order with a BOUND grant has a live worker under it; cancelling
+    it orphans the worker against the ledger. Refuse (denial recorded)
+    unless force - force is the on-record override. A merely held
+    (unbound) grant does not block: it is released by the cancel."""
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            _expire_held(cur)
+            cur.execute("SELECT * FROM todo_slot_grants WHERE work_order_id=%s AND state IN ('held','bound')", (work_order_id,))
+            grows = cur.fetchall()
+    bound = [g for g in grows if g["state"] == "bound"]
+    if bound and not force:
+        _record_denial("work_order", work_order_id, "cancel_work_order", "cancel_work_order",
+                       "cancel_with_bound_grant",
+                       {"work_order_id": work_order_id, "grant_id": str(bound[0]["id"]),
+                        "node": bound[0]["node"], "session_id": bound[0].get("session_id")})
+        raise ValueError("this work order has a BOUND slot grant (a live worker session) - cancelling it would orphan the worker (the 2026-12-01 arm-1 defect). Release the slot or let the worker finish first; pass force=true to cancel anyway - the grant is then released and the orphaning is on the record")
+    return grows
+
+
+def _cancel_wo_grant_effects(work_order_id, reason):
+    """After a work-order cancel lands: release any active grants and
+    cancel any queued slot request for the order, in one pass - a
+    cancellation never leaves ledger debris behind it."""
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE todo_slot_grants SET state='released', released_at=now(), release_reason=%s WHERE work_order_id=%s AND state IN ('held','bound')",
+                        (f"work order cancelled ({reason})", work_order_id))
+            cur.execute("UPDATE todo_slot_requests SET state='cancelled', updated_at=now() WHERE work_order_id=%s AND state IN ('queued','granted')",
+                        (work_order_id,))
+
+
 @mcp.tool(name="todo.cancel_element")
 def cancel_element(entity_type: str, entity_id: str, reason: str, expected_revision: Optional[int] = None, force: bool = False):
     auth = get_auth()
@@ -627,12 +721,16 @@ def cancel_element(entity_type: str, entity_id: str, reason: str, expected_revis
         raise ValueError(f"cannot cancel element in status {entity['status']}")
     check_revision(entity_type, entity_id, expected_revision)
     guarded("cancel_element", entity_type, entity_id, {"reason": reason, "force": force})
+    if entity_type == "work_order":
+        _guard_cancel_work_order(entity_id, force)
     from_status = entity["status"]
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(f"UPDATE {entity_table(entity_type)} SET status='cancelled', revision=revision+1, updated_at=now() WHERE id=%s", (entity_id,))
             write_transition(conn, entity_type, entity_id, from_status, "cancelled", "orchestrator")
     insert_comment(entity_type, entity_id, "orchestrator", f"cancelled: {reason}")
+    if entity_type == "work_order":
+        _cancel_wo_grant_effects(entity_id, reason)
     if entity_type == "step":
         task = get_entity("task", str(entity["task_id"]))
         if task and task.get("template_id"):
@@ -853,6 +951,8 @@ def board_view(project_id: Optional[str] = None):
             projects_raw = cur.fetchall()
             cur.execute("SELECT id, project_id, name, status, template_id, template_version, depends_on FROM todo_tasks ORDER BY created_at")
             tasks_raw = cur.fetchall()
+            task_levels = _effective_levels(cur)
+            task_holds = _task_hold_map(cur)
             cur.execute("SELECT id, task_id, name, status, order_idx, depends_on, metadata FROM todo_steps ORDER BY order_idx, created_at")
             steps_raw = cur.fetchall()
             cur.execute("SELECT id, step_id, name, status, revision, assigned_worker, artifact_path, subagent_session_id, metadata FROM todo_work_orders ORDER BY created_at")
@@ -936,6 +1036,15 @@ def board_view(project_id: Optional[str] = None):
         }
         if entity_type in ("task", "step"):
             node["depends_on"] = _deps_of(row)
+        if entity_type == "task":
+            lv = task_levels.get(str(row["id"]))
+            if lv:
+                node["level"] = lv[1]
+                node["level_base"] = lv[0]
+                node["level_why"] = lv[2]
+            hd = task_holds.get(str(row["id"]))
+            if hd:
+                node["hold"] = hd
         if entity_type == "step":
             node["order_idx"] = row.get("order_idx")
         if entity_type == "work_order":
@@ -1199,15 +1308,26 @@ def start_work_order(work_order_id: str, expected_revision: Optional[int] = None
     _worker_bound_work_order(auth, work_order_id)
     order = get_entity("work_order", work_order_id)
     step_id = str(order["step_id"])
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT task_id FROM todo_steps WHERE id=%s", (step_id,))
+            _srow = cur.fetchone()
+            hold = _task_hold(cur, str(_srow["task_id"])) if _srow else None
+    if hold:
+        _record_denial("work_order", work_order_id, "start_work_order", "start_work_order",
+                       "task_held", {"work_order_id": work_order_id, "hold": hold})
+        raise ValueError(f"this work order's task is {_hold_reason_text(hold)} - start refused while held")
     if not dependencies_done("step", step_id):
         raise ValueError("step dependencies not done")
     check_status("work_order", work_order_id, "open")
     check_revision("work_order", work_order_id, expected_revision)
+    wo_step_meta = _step_meta(step_id)
+    tenant_placed = isinstance(wo_step_meta.get("placement"), str) and wo_step_meta["placement"].startswith("tenant:")
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT 1 FROM todo_slot_grants WHERE work_order_id=%s AND state='bound'", (work_order_id,))
             has_bound_grant = cur.fetchone() is not None
-    if not has_bound_grant:
+    if not has_bound_grant and not tenant_placed:
         _record_denial("work_order", work_order_id, "start_work_order", "start_work_order",
                        "start_without_bound_grant", {"work_order_id": work_order_id})
         raise ValueError("start requires a bound slot grant for this work order - dispatch first (request_slot, spawn, bind_slot); a start with no bound grant is a cap bypass")
@@ -1308,6 +1428,13 @@ def create_work_order(step_id: str, name: str, assigned_worker: Optional[str] = 
     guarded("create_work_order", "step", step_id, {"name": name})
     with get_conn() as conn:
         with conn.cursor() as cur:
+            cur.execute("SELECT task_id FROM todo_steps WHERE id=%s", (step_id,))
+            _srow = cur.fetchone()
+            hold = _task_hold(cur, str(_srow["task_id"])) if _srow else None
+    if hold:
+        raise ValueError(f"this step's task is {_hold_reason_text(hold)} - no new work orders while held")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
             cur.execute("INSERT INTO todo_work_orders (step_id, name, status, assigned_worker) VALUES (%s,%s,'open',%s) RETURNING id", (step_id, name, assigned_worker))
             wid = cur.fetchone()["id"]
     return {"id": str(wid)}
@@ -1344,18 +1471,20 @@ def reject_work_order(work_order_id: str, reason: str, expected_revision: Option
 
 @mcp.tool(name="todo.cancel_work_order")
 @call_token
-def cancel_work_order(work_order_id: str, reason: str, expected_revision: Optional[int] = None, token: Optional[str] = None):
+def cancel_work_order(work_order_id: str, reason: str, expected_revision: Optional[int] = None, token: Optional[str] = None, force: bool = False):
     auth = get_auth()
     order = get_entity("work_order", work_order_id)
     _step_owner_of(auth, str(order["step_id"]))
     if order["status"] in ("done", "cancelled"):
         raise ValueError(f"cannot cancel work order in status {order['status']}")
     check_revision("work_order", work_order_id, expected_revision)
+    _guard_cancel_work_order(work_order_id, force)
     from_status = order["status"]
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("UPDATE todo_work_orders SET status='cancelled', revision=revision+1, updated_at=now() WHERE id=%s", (work_order_id,))
             write_transition(conn, "work_order", work_order_id, from_status, "cancelled", "step_owner")
+    _cancel_wo_grant_effects(work_order_id, reason)
     insert_comment("work_order", work_order_id, "step_owner", f"cancelled: {reason}")
     return {"ok": True}
 
@@ -1385,7 +1514,9 @@ def _next_ready():
             busy = {r["node"] for r in cur.fetchall()}
             cur.execute("""
                 SELECT w.id AS wo_id, w.name AS wo_name, w.step_id AS step_id,
-                       s.name AS step_name, t.name AS task_name, p.name AS project_name
+                       w.created_at AS wo_created, t.id AS task_id,
+                       s.name AS step_name, s.metadata AS step_meta,
+                       t.name AS task_name, p.name AS project_name
                 FROM todo_work_orders w
                 JOIN todo_steps s ON s.id = w.step_id
                 JOIN todo_tasks t ON t.id = s.task_id
@@ -1400,19 +1531,172 @@ def _next_ready():
             candidates = cur.fetchall()
             free_nodes = [n for n in SLOT_NODES if n not in busy]
     ready = [r for r in candidates if dependencies_done("step", str(r["step_id"]))]
-    if ready:
-        first = ready[0]
-        return {"kind": "work_order",
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            live_rows = _live_catalog(cur)
+            task_levels = _effective_levels(cur)
+            cluster_mode = _cluster_mode(cur)
+            task_holds = _task_hold_map(cur)
+            fill_threshold = _setting_int(cur, "fill_switch_threshold_minutes", 60)
+    dispatchable, held = [], []
+    l5_switch = []
+    for r in ready:
+        hold = task_holds.get(str(r["task_id"]))
+        if hold:
+            held.append({"kind": "work_order", "work_order_id": str(r["wo_id"]),
+                         "name": r["wo_name"], "step_name": r["step_name"],
+                         "task_name": r["task_name"],
+                         "reason": _hold_reason_text(hold)})
+            continue
+        sm = _meta_of({"metadata": r["step_meta"]})
+        ok, reason = _dispatch_state(sm, live_rows, busy)
+        if ok:
+            dispatchable.append((r, sm))
+        else:
+            held.append({"kind": "work_order", "work_order_id": str(r["wo_id"]),
+                         "name": r["wo_name"], "step_name": r["step_name"],
+                         "task_name": r["task_name"],
+                         "model_requirement": sm.get("model_requirement"),
+                         "placement": sm.get("placement"),
+                         "reason": reason})
+            if (task_levels.get(str(r["task_id"]), (3, 3, ""))[0] == 5
+                    and reason and reason.startswith("no live model satisfies requirement")):
+                l5_switch.append((r, sm))
+    dispatchable, held, fill_marks = _fill_gate(dispatchable, held, l5_switch, fill_threshold)
+    ordered, level1 = [], []
+    for (r, sm) in dispatchable:
+        base, eff, why = task_levels.get(str(r["task_id"]), (3, 3, "default L3"))
+        if base == 1:
+            level1.append({"kind": "work_order", "work_order_id": str(r["wo_id"]),
+                           "name": r["wo_name"], "step_name": r["step_name"],
+                           "task_name": r["task_name"], "level": 1, "level_why": why,
+                           "note": "L1 is orchestrator-handled (madchaz live, short requests) - never dispatched to a worker"})
+        elif base == 5 and cluster_mode == "economy":
+            held.append({"kind": "work_order", "work_order_id": str(r["wo_id"]),
+                         "name": r["wo_name"], "step_name": r["step_name"],
+                         "task_name": r["task_name"], "level": base, "level_why": why,
+                         "reason": "held by cluster mode: L5 background work runs only in Heating mode"})
+        else:
+            ordered.append((eff, r["wo_created"], r, sm, why))
+    ordered.sort(key=lambda x: (x[0], x[1]))
+    # Fill claim (2026-12-01): L5 entries surface only on nodes the
+    # ready queue does not claim. Walk in dispatch order, consuming
+    # nodes the way request_slot would (SLOT_NODES order among the
+    # satisfying free nodes); an L5 entry is kept only if a node it
+    # can use remains - resident items need a satisfying node, switch
+    # items (fill_marks) need any node. Tenant items never consume.
+    _pool = list(free_nodes)
+    _kept = []
+    for _e in ordered:
+        _r, _sm = _e[2], _e[3]
+        _plc = _sm.get("placement")
+        if isinstance(_plc, str) and _plc.startswith("tenant:"):
+            _kept.append(_e)
+            continue
+        _base = task_levels.get(str(_r["task_id"]), (3, 3, ""))[0]
+        if _base != 5:
+            for _n in SLOT_NODES:
+                if _n in _pool and _requirement_matches(_sm.get("model_requirement"), live_rows.get(_n)):
+                    _pool.remove(_n)
+                    break
+            _kept.append(_e)
+            continue
+        _eid = str(_r["wo_id"])
+        if not _sm.get("max_duration_minutes"):
+            held.append({"kind": "work_order", "work_order_id": _eid,
+                         "name": _r["wo_name"], "step_name": _r["step_name"],
+                         "task_name": _r["task_name"],
+                         "model_requirement": _sm.get("model_requirement"),
+                         "placement": _sm.get("placement"),
+                         "reason": "fill gate: L5 step declares no max_duration_minutes - not fill-eligible"})
+            continue
+        if _eid in fill_marks:
+            if not _pool:
+                held.append({"kind": "work_order", "work_order_id": _eid,
+                             "name": _r["wo_name"], "step_name": _r["step_name"],
+                             "task_name": _r["task_name"],
+                             "model_requirement": _sm.get("model_requirement"),
+                             "placement": _sm.get("placement"),
+                             "reason": "fill gate: the ready queue claims the pool this turn - L5 fill waits for an unclaimed node"})
+                continue
+            fill_marks[_eid]["switch_node"] = _pool[0]
+            _pool.remove(_pool[0])
+            _kept.append(_e)
+            continue
+        _sat = [n for n in _pool if _requirement_matches(_sm.get("model_requirement"), live_rows.get(n))]
+        if not _sat:
+            held.append({"kind": "work_order", "work_order_id": _eid,
+                         "name": _r["wo_name"], "step_name": _r["step_name"],
+                         "task_name": _r["task_name"],
+                         "model_requirement": _sm.get("model_requirement"),
+                         "placement": _sm.get("placement"),
+                         "reason": "fill gate: the ready queue claims the pool this turn - L5 fill waits for an unclaimed node"})
+            continue
+        _pool.remove(_sat[0])
+        _kept.append(_e)
+    ordered = _kept
+    if ordered:
+        # The step scan below only runs when no work order dispatches;
+        # L1 steps (orchestrator-handled, most time-sensitive) and, in
+        # Economy, mode-held L5 steps must still be named in THIS
+        # answer - never silently absent behind a dispatchable order.
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT s.id AS step_id, s.name AS step_name, t.id AS task_id,
+                           t.name AS task_name
+                    FROM todo_steps s
+                    JOIN todo_tasks t ON t.id = s.task_id
+                    JOIN todo_projects p ON p.id = t.project_id
+                    WHERE s.status IN ('open','in_progress')
+                      AND t.status NOT IN ('done','cancelled')
+                      AND p.status NOT IN ('done','cancelled')
+                      AND NOT EXISTS (SELECT 1 FROM todo_work_orders w
+                                      WHERE w.step_id = s.id
+                                        AND w.status IN ('open','in_progress','done_proposed'))""")
+                l1_step_rows = cur.fetchall()
+        for r in l1_step_rows:
+            base, _eff2, why2 = task_levels.get(str(r["task_id"]), (3, 3, "default L3"))
+            hold2 = task_holds.get(str(r["task_id"]))
+            if hold2 and dependencies_done("step", str(r["step_id"])):
+                held.append({"kind": "step", "step_id": str(r["step_id"]),
+                             "name": r["step_name"], "task_name": r["task_name"],
+                             "reason": _hold_reason_text(hold2)})
+            elif base == 1 and dependencies_done("step", str(r["step_id"])):
+                level1.append({"kind": "step", "step_id": str(r["step_id"]),
+                               "name": r["step_name"], "task_name": r["task_name"],
+                               "level": 1, "level_why": why2,
+                               "note": "L1 is orchestrator-handled (madchaz live, short requests) - never dispatched to a worker"})
+            elif base == 5 and cluster_mode == "economy" and dependencies_done("step", str(r["step_id"])):
+                held.append({"kind": "step", "step_id": str(r["step_id"]),
+                             "name": r["step_name"], "task_name": r["task_name"],
+                             "level": base, "level_why": why2,
+                             "reason": "held by cluster mode: L5 background work runs only in Heating mode"})
+        eff, _c, first, fsm, why = ordered[0]
+        head = {"kind": "work_order",
                 "work_order_id": str(first["wo_id"]), "name": first["wo_name"],
                 "step_name": first["step_name"], "task_name": first["task_name"],
                 "project_name": first["project_name"],
-                "ready_count": len(ready),
-                "free_nodes": free_nodes}
+                "model_requirement": fsm.get("model_requirement"),
+                "placement": fsm.get("placement"),
+                "level": eff, "level_why": why, "cluster_mode": cluster_mode,
+                "ready_count": len(ordered),
+                "free_nodes": free_nodes,
+                "held": held, "level1_orchestrator": level1}
+        if task_levels.get(str(first["task_id"]), (3, 3, ""))[0] == 5:
+            head["fill"] = True
+            _fm = fill_marks.get(str(first["wo_id"]))
+            if _fm:
+                head["fill_switch"] = {"node": _fm.get("switch_node"),
+                                       "requirement": _fm.get("switch_requirement"),
+                                       "note": "this batch clears the switch threshold: run the model-switch template for the named node first, then dispatch the batch under fill grants"}
+        return head
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("""
                 SELECT s.id AS step_id, s.name AS step_name,
-                       s.metadata->>'agent' AS step_owner,
+                       s.created_at AS step_created, t.id AS task_id,
+                       s.metadata->>'agent' AS step_owner, s.metadata AS step_meta,
                        t.name AS task_name, p.name AS project_name
                 FROM todo_steps s
                 JOIN todo_tasks t ON t.id = s.task_id
@@ -1426,15 +1710,128 @@ def _next_ready():
                 ORDER BY s.created_at ASC""")
             step_candidates = cur.fetchall()
     ready_steps = [r for r in step_candidates if dependencies_done("step", str(r["step_id"]))]
-    if not ready_steps:
+    dispatchable_steps = []
+    l5_switch_steps = []
+    for r in ready_steps:
+        hold = task_holds.get(str(r["task_id"]))
+        if hold:
+            held.append({"kind": "step", "step_id": str(r["step_id"]),
+                         "name": r["step_name"],
+                         "task_name": r["task_name"],
+                         "reason": _hold_reason_text(hold)})
+            continue
+        sm = _meta_of({"metadata": r["step_meta"]})
+        ok, reason = _dispatch_state(sm, live_rows, busy)
+        if ok:
+            dispatchable_steps.append((r, sm))
+        else:
+            held.append({"kind": "step", "step_id": str(r["step_id"]),
+                         "name": r["step_name"],
+                         "task_name": r["task_name"],
+                         "model_requirement": sm.get("model_requirement"),
+                         "placement": sm.get("placement"),
+                         "reason": reason})
+            if (task_levels.get(str(r["task_id"]), (3, 3, ""))[0] == 5
+                    and reason and reason.startswith("no live model satisfies requirement")):
+                l5_switch_steps.append((r, sm))
+    dispatchable_steps, held, fill_marks_steps = _fill_gate(dispatchable_steps, held, l5_switch_steps, fill_threshold)
+    ordered_steps = []
+    for (r, sm) in dispatchable_steps:
+        base, eff, why = task_levels.get(str(r["task_id"]), (3, 3, "default L3"))
+        if base == 1:
+            level1.append({"kind": "step", "step_id": str(r["step_id"]),
+                           "name": r["step_name"], "task_name": r["task_name"],
+                           "level": 1, "level_why": why,
+                           "note": "L1 is orchestrator-handled (madchaz live, short requests) - never dispatched to a worker"})
+        elif base == 5 and cluster_mode == "economy":
+            held.append({"kind": "step", "step_id": str(r["step_id"]),
+                         "name": r["step_name"], "task_name": r["task_name"],
+                         "level": base, "level_why": why,
+                         "reason": "held by cluster mode: L5 background work runs only in Heating mode"})
+        else:
+            ordered_steps.append((eff, r["step_created"], r, sm, why))
+    ordered_steps.sort(key=lambda x: (x[0], x[1]))
+    # Fill claim, step path (2026-12-01): same rule as the work-order
+    # path - L5 steps surface only on unclaimed nodes.
+    _pool = list(free_nodes)
+    _kept = []
+    for _e in ordered_steps:
+        _r, _sm = _e[2], _e[3]
+        _plc = _sm.get("placement")
+        if isinstance(_plc, str) and _plc.startswith("tenant:"):
+            _kept.append(_e)
+            continue
+        _base = task_levels.get(str(_r["task_id"]), (3, 3, ""))[0]
+        if _base != 5:
+            for _n in SLOT_NODES:
+                if _n in _pool and _requirement_matches(_sm.get("model_requirement"), live_rows.get(_n)):
+                    _pool.remove(_n)
+                    break
+            _kept.append(_e)
+            continue
+        _eid = str(_r["step_id"])
+        if not _sm.get("max_duration_minutes"):
+            held.append({"kind": "step", "step_id": _eid,
+                         "name": _r["step_name"],
+                         "task_name": _r["task_name"],
+                         "model_requirement": _sm.get("model_requirement"),
+                         "placement": _sm.get("placement"),
+                         "reason": "fill gate: L5 step declares no max_duration_minutes - not fill-eligible"})
+            continue
+        if _eid in fill_marks_steps:
+            if not _pool:
+                held.append({"kind": "step", "step_id": _eid,
+                             "name": _r["step_name"],
+                             "task_name": _r["task_name"],
+                             "model_requirement": _sm.get("model_requirement"),
+                             "placement": _sm.get("placement"),
+                             "reason": "fill gate: the ready queue claims the pool this turn - L5 fill waits for an unclaimed node"})
+                continue
+            fill_marks_steps[_eid]["switch_node"] = _pool[0]
+            _pool.remove(_pool[0])
+            _kept.append(_e)
+            continue
+        _sat = [n for n in _pool if _requirement_matches(_sm.get("model_requirement"), live_rows.get(n))]
+        if not _sat:
+            held.append({"kind": "step", "step_id": _eid,
+                         "name": _r["step_name"],
+                         "task_name": _r["task_name"],
+                         "model_requirement": _sm.get("model_requirement"),
+                         "placement": _sm.get("placement"),
+                         "reason": "fill gate: the ready queue claims the pool this turn - L5 fill waits for an unclaimed node"})
+            continue
+        _pool.remove(_sat[0])
+        _kept.append(_e)
+    ordered_steps = _kept
+    if not ordered_steps:
+        if held:
+            return {"kind": "held", "ready_count": 0,
+                    "free_nodes": free_nodes, "held": held,
+                    "level1_orchestrator": level1, "cluster_mode": cluster_mode}
+        if level1:
+            return {"kind": "orchestrator", "ready_count": 0,
+                    "free_nodes": free_nodes, "held": held,
+                    "level1_orchestrator": level1, "cluster_mode": cluster_mode}
         return None
-    first = ready_steps[0]
-    return {"kind": "step", "action": "create_work_order",
+    eff, _c, first, fsm, why = ordered_steps[0]
+    head = {"kind": "step", "action": "create_work_order",
             "step_id": str(first["step_id"]), "step_name": first["step_name"],
             "step_owner": first["step_owner"],
             "task_name": first["task_name"], "project_name": first["project_name"],
-            "ready_count": len(ready_steps),
-            "free_nodes": free_nodes}
+            "model_requirement": fsm.get("model_requirement"),
+            "placement": fsm.get("placement"),
+            "level": eff, "level_why": why, "cluster_mode": cluster_mode,
+            "ready_count": len(ordered_steps),
+            "free_nodes": free_nodes,
+            "held": held, "level1_orchestrator": level1}
+    if task_levels.get(str(first["task_id"]), (3, 3, ""))[0] == 5:
+        head["fill"] = True
+        _fm = fill_marks_steps.get(str(first["step_id"]))
+        if _fm:
+            head["fill_switch"] = {"node": _fm.get("switch_node"),
+                                   "requirement": _fm.get("switch_requirement"),
+                                   "note": "this batch clears the switch threshold: run the model-switch template for the named node first, then create the batch's work orders and dispatch them under fill grants"}
+    return head
 
 @mcp.tool(name="todo.next_ready")
 def next_ready():
@@ -1453,6 +1850,9 @@ def next_ready():
     if not auth or auth.get("cls") not in ("orchestrator", "validator"):
         raise PermissionError("orchestrator or validator required")
     dispatch = _next_ready()
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            mode_now = _cluster_mode(cur)
     closures_owed, mechanical_waits, decision_owed, suspended = [], [], [], []
     with get_conn() as conn:
         with conn.cursor() as cur:
@@ -1566,9 +1966,19 @@ def next_ready():
                     if cur.fetchone()["n"]:
                         decision_owed.append({"kind": kind, "id": str(r["id"]), "name": r["name"],
                                               "reason": "a dependency is cancelled; this element can never become ready"})
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            _refresh_slot_requests(cur)
+            cur.execute("SELECT * FROM todo_slot_requests WHERE state IN ('queued','granted') ORDER BY created_at ASC")
+            slot_requests = [_slot_request_row(r) for r in cur.fetchall()]
+            owed = _default_stack_owed(cur) if mode_now == "economy" else []
     return {"dispatch": dispatch, "closures_owed": closures_owed,
             "decision_owed": decision_owed, "suspended": suspended,
-            "mechanical_waits": mechanical_waits, "free_nodes": free_nodes}
+            "mechanical_waits": mechanical_waits, "free_nodes": free_nodes,
+            "cluster_mode": mode_now,
+            "slot_requests": slot_requests,
+            "default_stack_owed": owed,
+            "level1_orchestrator": (dispatch or {}).get("level1_orchestrator", [])}
 
 
 @mcp.tool(name="todo.propose_step_done")
@@ -1717,7 +2127,13 @@ def validate_done(entity_type: str, entity_id: str, expected_revision: Optional[
 # requested BEFORE a dispatch or a resume, bound to the child session
 # immediately after spawning, and released by the reconciler when the
 # session ends or goes quiet (or explicitly via release_slot).
-SLOT_NODES = ["db01", "db03", "db04"]
+# The grant pool: db01/db03 only since 2026-11-30 (madchaz's tooling
+# update). db04 left the pool when it became a tenant node - the
+# orchestrator's own seat, Hindsight's judgment endpoint, and
+# Chronoa's home, Glimmer-pinned by tenancy. Tenant work is placed
+# with placement tenant:db04 and never holds a grant; the dispatch
+# cap is therefore two running workers.
+SLOT_NODES = ["db01", "db03"]
 SLOT_PROVIDERS = {"db01": "glimmer-db01", "db03": "glimmer-db03", "db04": "glimmer-db04"}
 HELD_TTL_SECONDS = 600
 
@@ -1775,7 +2191,12 @@ def request_slot(work_order_id: str, mode: str = "dispatch", node: Optional[str]
     """Ask the tool for a dispatch slot (AGENTS.md 4.3: the tool grants
     the slot). Dispatch mode: the work order must be open, its step's
     dependencies done; returns the least-loaded free node in
-    db01/db03/db04 order. Resume mode: the work order must be
+    db01/db03 order (the grant pool since 2026-11-30; db04 is a
+    tenant node and is never granted). The step's model_requirement and placement
+    are read from the BOARD (step metadata), never from the caller: a
+    grant is issued only on a node whose live model satisfies the
+    requirement, and a tenant:<node> step is answered grant-free -
+    pinned on its tenant node, outside the pool and the cap. Resume mode: the work order must be
     in_progress and node + session_id name the paused session's own
     node; the grant is issued only if that node is free."""
     auth = get_auth()
@@ -1792,7 +2213,7 @@ def request_slot(work_order_id: str, mode: str = "dispatch", node: Optional[str]
         if order["status"] != "in_progress":
             raise ValueError(f"resume requires an in_progress work order, got {order['status']}")
         if node not in SLOT_NODES:
-            raise ValueError("resume requires the session's own node (db01/db03/db04)")
+            raise ValueError("resume requires the session's own node (db01/db03 - the grant pool)")
         if not session_id:
             raise ValueError("resume requires the paused session_id")
         registered = order.get("subagent_session_id")
@@ -1804,6 +2225,37 @@ def request_slot(work_order_id: str, mode: str = "dispatch", node: Optional[str]
             raise ValueError("resume session does not match the work order's registered session")
     if not dependencies_done("step", str(order["step_id"])):
         raise ValueError("step dependencies not done - no slot until they are")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT task_id FROM todo_steps WHERE id=%s", (str(order["step_id"]),))
+            _srow = cur.fetchone()
+            hold = _task_hold(cur, str(_srow["task_id"])) if _srow else None
+    if hold:
+        _record_denial("work_order", work_order_id, "request_slot", "request_slot",
+                       "task_held", {"work_order_id": work_order_id, "hold": hold})
+        raise ValueError(f"this work order's task is {_hold_reason_text(hold)} - no slot while held; the hold clears only on madchaz's word (todo.clear_hold)")
+    step_meta = _step_meta(str(order["step_id"]))
+    requirement = step_meta.get("model_requirement")
+    placement = step_meta.get("placement")
+    if isinstance(placement, str) and placement.startswith("tenant:"):
+        tnode = placement.split(":", 1)[1].strip()
+        if tnode not in TENANT_NODES:
+            raise ValueError(f"tenant placement names an unknown node: {tnode}")
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                live_rows = _live_catalog(cur)
+        live = live_rows.get(tnode)
+        if not _requirement_matches(requirement, live):
+            _record_denial("work_order", work_order_id, "request_slot", "request_slot",
+                           "tenant_node_does_not_satisfy_step_requirement",
+                           {"work_order_id": work_order_id, "placement": placement,
+                            "model_requirement": requirement,
+                            "tenant_live": live})
+            raise ValueError(f"tenant node {tnode} is serving {live.get('provider_id') if live else 'nothing'}, which does not satisfy this step's requirement {requirement or 'any'} - refusing to place the step on the wrong model")
+        return {"placement": "tenant", "node": tnode, "grant_id": None, "grant": None,
+                "provider": live.get("provider_id"), "model": live.get("model"),
+                "model_requirement": requirement,
+                "note": "tenant step: spawn pinned on the tenant node, no slot grant - outside the worker pool and the dispatch cap"}
     # request_slot guard for pre-registered subagent_session_id
     if mode == "dispatch" and order.get("subagent_session_id"):
         if not node:
@@ -1842,9 +2294,26 @@ def request_slot(work_order_id: str, mode: str = "dispatch", node: Optional[str]
     with get_conn() as conn:
         with conn.cursor() as cur:
             _expire_held(cur)
+            # grant class (2026-12-01 fill design): an L5 task's dispatch
+            # in Heating is a revocable fill grant; everything else firm.
+            _tid = _task_id_of_step(cur, str(order["step_id"]))
+            _base = _task_base_level(cur, _tid) if _tid else 3
+            grant_class = "fill" if (_base == 5 and _cluster_mode(cur) == "heating") else "firm"
             cur.execute("SELECT id FROM todo_slot_grants WHERE work_order_id=%s AND state IN ('held','bound')", (work_order_id,))
             if cur.fetchone():
                 raise ValueError("work order already holds an active grant")
+            if requirement:
+                live_rows = _live_catalog(cur)
+                matching = [c for c in candidates if _requirement_matches(requirement, live_rows.get(c))]
+                if not matching:
+                    _record_denial("work_order", work_order_id, "request_slot", "request_slot",
+                                   "step_requirement_not_satisfiable_on_any_candidate",
+                                   {"work_order_id": work_order_id, "mode": mode,
+                                    "model_requirement": requirement,
+                                    "candidates": candidates,
+                                    "live": {c: (live_rows.get(c) or {}).get("provider_id") for c in candidates}})
+                    raise ValueError(f"this step's model_requirement {requirement} is not satisfied by any candidate node's live model - refusing to grant a node serving a different model")
+                candidates = matching
             if provider:
                 live_map = {c: _live_provider(cur, c) for c in candidates}
                 matching = [c for c in candidates if live_map[c] == provider]
@@ -1859,14 +2328,26 @@ def request_slot(work_order_id: str, mode: str = "dispatch", node: Optional[str]
                 try:
                     with conn.transaction():
                         cur.execute(
-                            "INSERT INTO todo_slot_grants (work_order_id, node, session_id, mode, expires_at) VALUES (%s,%s,%s,%s, now() + make_interval(secs => %s)) RETURNING *",
-                            (work_order_id, cand, session_id, mode, HELD_TTL_SECONDS))
+                            "INSERT INTO todo_slot_grants (work_order_id, node, session_id, mode, grant_class, expires_at) VALUES (%s,%s,%s,%s,%s, now() + make_interval(secs => %s)) RETURNING *",
+                            (work_order_id, cand, session_id, mode, grant_class, HELD_TTL_SECONDS))
                         row = cur.fetchone()
                         row = _grant_row(row)
                         return {"grant_id": row["id"], "grant": row, "node": cand,
-                                "provider": _live_provider(cur, cand), "model": _live_model(cur, cand)}
+                                "grant_class": row.get("grant_class", grant_class),
+                                "provider": _live_provider(cur, cand), "model": _live_model(cur, cand),
+                                "model_requirement": requirement}
                 except _pg.errors.UniqueViolation:
                     continue
+    if mode == "dispatch":
+        # get-back hold (2026-12-01): blocked only by fill or by an
+        # in-progress switch -> queue a slot request instead of a bare
+        # refusal; the reconciler grants + pokes when the node frees.
+        held_resp = _maybe_queue_slot_request(work_order_id, candidates, requirement)
+        if held_resp is not None:
+            return held_resp
+    if requirement:
+        return {"slot": None, "reason": f"nodes satisfying requirement {requirement} are occupied",
+                "model_requirement": requirement}
     if provider:
         return {"slot": None, "reason": f"the node running {provider} is occupied"}
     return {"slot": None, "reason": ("node %s is occupied" % node) if mode == "resume" else "all nodes occupied"}
@@ -1900,11 +2381,29 @@ def bind_slot(grant_id: str, session_id: str):
             wo_row = cur.fetchone()
             registered_session = wo_row["subagent_session_id"] if wo_row else None
             if registered_session and registered_session != session_id:
-                _record_denial("work_order", str(row["work_order_id"]), "bind_slot", "bind_slot",
-                               "bind_slot_session_mismatch_work_order_registered_session",
-                               {"grant_id": grant_id, "work_order_id": str(row["work_order_id"]),
-                                "registered_session": registered_session, "attempted_session": session_id})
-                raise ValueError("bind_slot session mismatch: work order has registered session")
+                # Supersede path (2026-12-01, the arm-1 defect fix): the
+                # registered session is demonstrably finished - no active
+                # grant names it and its most recent grant was released
+                # by the reconciler as session-finished - and this grant
+                # is a fresh dispatch grant (state held). Then the bind
+                # proceeds and _stamp_wo_session re-registers the WO to
+                # the new session; the supersede is commented on the WO.
+                # Every other mismatch refuses exactly as before.
+                cur.execute("SELECT COUNT(*) AS n FROM todo_slot_grants WHERE session_id=%s AND state IN ('held','bound') AND id<>%s",
+                            (registered_session, grant_id))
+                live_named = cur.fetchone()["n"]
+                cur.execute("SELECT release_reason FROM todo_slot_grants WHERE session_id=%s AND state='released' ORDER BY created_at DESC LIMIT 1",
+                            (registered_session,))
+                last_rel = cur.fetchone()
+                finished = bool(last_rel and (last_rel.get("release_reason") or "").startswith("session finished"))
+                if live_named or not finished or row["state"] != "held":
+                    _record_denial("work_order", str(row["work_order_id"]), "bind_slot", "bind_slot",
+                                   "bind_slot_session_mismatch_work_order_registered_session",
+                                   {"grant_id": grant_id, "work_order_id": str(row["work_order_id"]),
+                                    "registered_session": registered_session, "attempted_session": session_id})
+                    raise ValueError("bind_slot session mismatch: work order has registered session")
+                insert_comment("work_order", str(row["work_order_id"]), "orchestrator",
+                               f"bind supersede: registered session {registered_session} is finished (its grant was released: {last_rel['release_reason']}); binding new session {session_id} under grant {grant_id}")
             if row["state"] == "bound" and row["session_id"] == session_id:
                 _stamp_wo_session(cur, row["work_order_id"], session_id)
                 return {"ok": True, "grant": _grant_row(row), "idempotent": True}
@@ -1943,71 +2442,921 @@ def list_grants(state: Optional[str] = None):
                 cur.execute("SELECT * FROM todo_slot_grants ORDER BY created_at DESC LIMIT 100")
             return [_grant_row(r) for r in cur.fetchall()]
 
-@mcp.tool(name="todo.list_models")
-def list_models():
-    """The slot provider registry: every providerID children are
-    spawned with, the node it serves from, and the model it serves.
-    The reconciler's provider cross-check reads this registry first
-    (then the -dbNN suffix rule, then the built-in Glimmer defaults),
-    so a provider registered here is cross-checked from the
-    reconciler's next run - no code edit."""
+@mcp.tool(name="todo.list_slot_requests")
+def list_slot_requests(state: Optional[str] = None):
+    """Queued/granted slot requests (the get-back hold, 2026-12-01).
+    The reconciler polls queued requests and fulfills them; the
+    orchestrator can inspect them here."""
     auth = get_auth()
     if not auth or auth.get("cls") not in ("orchestrator", "validator"):
         raise PermissionError("orchestrator or validator required")
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT p.provider_id, p.node, p.model, p.notes, p.created_at, p.updated_at, (l.provider_id IS NOT NULL) AS live FROM todo_slot_providers p LEFT JOIN todo_node_live l ON l.provider_id = p.provider_id AND l.node = p.node ORDER BY p.provider_id")
+            _refresh_slot_requests(cur)
+            if state:
+                cur.execute("SELECT * FROM todo_slot_requests WHERE state=%s ORDER BY created_at ASC LIMIT 100", (state,))
+            else:
+                cur.execute("SELECT * FROM todo_slot_requests ORDER BY created_at DESC LIMIT 100")
+            return [_slot_request_row(r) for r in cur.fetchall()]
+
+
+@mcp.tool(name="todo.fulfill_slot_request")
+def fulfill_slot_request(request_id: str):
+    """Grant a queued slot request if its work order can now be
+    served: a candidate node is free and its live model satisfies the
+    step's requirement (read from the board, as request_slot does).
+    The reconciler calls this on its tick and pokes the orchestrator
+    on a fresh grant. Idempotent: an already-granted request whose
+    grant is still active reports its grant."""
+    auth = get_auth()
+    if not auth or auth.get("cls") != "orchestrator":
+        raise PermissionError("orchestrator required")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            _refresh_slot_requests(cur)
+            _expire_held(cur)
+            cur.execute("SELECT * FROM todo_slot_requests WHERE id=%s", (request_id,))
+            req = cur.fetchone()
+            if not req:
+                raise ValueError("slot request not found")
+            if req["state"] == "cancelled":
+                return {"granted": False, "state": "cancelled", "reason": "request was cancelled"}
+            if req["state"] == "granted":
+                cur.execute("SELECT * FROM todo_slot_grants WHERE id=%s AND state IN ('held','bound')", (str(req["grant_id"]),))
+                g = cur.fetchone()
+                if g:
+                    return {"granted": True, "already": True, "grant_id": str(g["id"]),
+                            "node": g["node"], "work_order_id": str(req["work_order_id"]),
+                            "poked": req["poked_at"] is not None}
+                # grant vanished between refresh and read - fall through and re-evaluate
+            order = get_entity("work_order", str(req["work_order_id"]))
+            if not order or order["status"] != "open":
+                cur.execute("UPDATE todo_slot_requests SET state='cancelled', updated_at=now() WHERE id=%s", (request_id,))
+                return {"granted": False, "state": "cancelled", "reason": "work order is no longer open"}
+            if not dependencies_done("step", str(order["step_id"])):
+                return {"granted": False, "state": "queued", "reason": "step dependencies not done yet"}
+            hold = _task_hold(cur, str(_task_id_of_step(cur, str(order["step_id"]))))
+            if hold:
+                return {"granted": False, "state": "queued", "reason": f"task is {_hold_reason_text(hold)}"}
+            cur.execute("SELECT * FROM todo_slot_grants WHERE work_order_id=%s AND state IN ('held','bound')", (str(req["work_order_id"]),))
+            existing = cur.fetchone()
+            if existing:
+                cur.execute("UPDATE todo_slot_requests SET state='granted', grant_id=%s, node=%s, updated_at=now() WHERE id=%s",
+                            (str(existing["id"]), existing["node"], request_id))
+                return {"granted": True, "already": True, "grant_id": str(existing["id"]),
+                        "node": existing["node"], "work_order_id": str(req["work_order_id"]),
+                        "poked": req["poked_at"] is not None}
+            step_meta = _step_meta(str(order["step_id"]))
+            requirement = step_meta.get("model_requirement")
+            live_rows = _live_catalog(cur)
+            candidates = [n for n in SLOT_NODES if _requirement_matches(requirement, live_rows.get(n))]
+            for cand in candidates:
+                try:
+                    with conn.transaction():
+                        cur.execute(
+                            "INSERT INTO todo_slot_grants (work_order_id, node, session_id, mode, grant_class, expires_at) VALUES (%s,%s,%s,'dispatch','firm', now() + make_interval(secs => %s)) RETURNING *",
+                            (str(req["work_order_id"]), cand, None, HELD_TTL_SECONDS))
+                        grow = _grant_row(cur.fetchone())
+                        cur.execute("UPDATE todo_slot_requests SET state='granted', grant_id=%s, node=%s, updated_at=now() WHERE id=%s",
+                                    (grow["id"], cand, request_id))
+                        return {"granted": True, "grant_id": grow["id"], "grant": grow,
+                                "node": cand, "work_order_id": str(req["work_order_id"]),
+                                "provider": _live_provider(cur, cand),
+                                "model_requirement": requirement}
+                except psycopg.errors.UniqueViolation:
+                    continue
+            return {"granted": False, "state": "queued",
+                    "reason": "no candidate node is free and satisfying yet"}
+
+
+def _task_id_of_step(cur, step_id):
+    cur.execute("SELECT task_id FROM todo_steps WHERE id=%s", (step_id,))
+    r = cur.fetchone()
+    return str(r["task_id"]) if r else None
+
+
+@mcp.tool(name="todo.cancel_slot_request")
+def cancel_slot_request(request_id: str, reason: str):
+    """Cancel a queued or granted slot request (e.g. the orchestrator
+    superseded the work order by hand). A live grant is NOT released -
+    it belongs to the work order; this only stops the get-back."""
+    auth = get_auth()
+    if not auth or auth.get("cls") != "orchestrator":
+        raise PermissionError("orchestrator required")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE todo_slot_requests SET state='cancelled', updated_at=now() WHERE id=%s AND state IN ('queued','granted') RETURNING *",
+                        (request_id,))
+            row = cur.fetchone()
+            if not row:
+                raise ValueError("slot request not found or not active")
+            return {"ok": True, "slot_request": _slot_request_row(row), "reason": reason}
+
+
+@mcp.tool(name="todo.mark_slot_request_poked")
+def mark_slot_request_poked(request_id: str):
+    """The reconciler records a delivered poke so a granted request is
+    not re-poked on every tick."""
+    auth = get_auth()
+    if not auth or auth.get("cls") != "orchestrator":
+        raise PermissionError("orchestrator required")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE todo_slot_requests SET poked_at=now(), updated_at=now() WHERE id=%s AND state='granted' RETURNING *",
+                        (request_id,))
+            row = cur.fetchone()
+            if not row:
+                raise ValueError("slot request not found or not granted")
+            return {"ok": True, "slot_request": _slot_request_row(row)}
+
+
+REQ_KINDS = ("provider", "model", "family", "kind", "capability", "use",
+             "not_provider", "not_family")
+TENANT_NODES = ("db01", "db02", "db03", "db04")
+
+
+def _parse_requirement(req):
+    """A step's model_requirement: 'any' (or absent) or '<kind>:<value>'
+    with kind in REQ_KINDS. Raises ValueError on malformed input."""
+    if req is None:
+        return ("any", None)
+    req = str(req).strip()
+    if not req or req == "any":
+        return ("any", None)
+    if ":" not in req:
+        raise ValueError(f"model_requirement must be 'any' or '<kind>:<value>' (kinds: {', '.join(REQ_KINDS)}), got {req!r}")
+    k, v = req.split(":", 1)
+    k, v = k.strip(), v.strip()
+    if k not in REQ_KINDS or not v:
+        raise ValueError(f"model_requirement kind must be one of {REQ_KINDS} with a non-empty value, got {req!r}")
+    return (k, v)
+
+
+def _validate_requirement(cur, req):
+    """Registration-time validation against the catalog and the tag
+    table (what is valid): provider:/not_provider: must name a
+    registered model; model: must name a registered model's model;
+    capability: must be a live tag (unknown or retired is refused -
+    retired tags keep their meaning reserved). family:/kind:/use: are
+    open patterns with no registry to check against."""
+    k, v = _parse_requirement(req)
+    if k in ("provider", "not_provider"):
+        cur.execute("SELECT 1 FROM todo_models WHERE model_id = %s", (v,))
+        if not cur.fetchone():
+            raise ValueError(f"model_requirement {req!r}: no model registered as {v!r} (todo.list_models shows the catalog)")
+    elif k == "model":
+        cur.execute("SELECT 1 FROM todo_models WHERE model = %s", (v,))
+        if not cur.fetchone():
+            raise ValueError(f"model_requirement {req!r}: no registered model serves {v!r} (todo.list_models shows the catalog)")
+    elif k == "capability":
+        row = _tag_state(cur, v)
+        if row is None:
+            raise ValueError(f"model_requirement {req!r}: {v!r} is not a known capability tag (todo.list_capabilities shows what is valid)")
+        if row["retired_at"] is not None:
+            raise ValueError(f"model_requirement {req!r}: capability tag {v!r} is retired - it names a capability no live model carries")
+
+
+def _validate_placement(placement, where):
+    if placement is None or placement == "grant":
+        return
+    if isinstance(placement, str) and placement.startswith("tenant:") \
+            and placement.split(":", 1)[1].strip() in TENANT_NODES:
+        return
+    raise ValueError(f"{where}: placement must be 'grant' or 'tenant:<node>' with node in {TENANT_NODES}, got {placement!r}")
+
+
+def validate_step_requirements(step_dag):
+    """Registration gate for create_template / add_template_version /
+    create_step: every step's model_requirement and placement checked
+    before the version is stored."""
+    reqs = []
+    for s in step_dag:
+        if s.get("model_requirement"):
+            reqs.append(s["model_requirement"])
+        _validate_placement(s.get("placement"), f"step {s.get('key') or s.get('name')}")
+    if reqs:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                for r in reqs:
+                    _validate_requirement(cur, r)
+
+
+def _live_catalog(cur):
+    """node -> live catalog row (provider, model, kind, capabilities,
+    use) from todo_node_live joined to the catalog."""
+    cur.execute("""SELECT l.node, l.provider_id, l.model, m.kind,
+                          m.capabilities, m.use_note
+                   FROM todo_node_live l
+                   LEFT JOIN todo_models m ON m.model_id = l.provider_id""")
+    return {r["node"]: dict(r) for r in cur.fetchall()}
+
+
+def _requirement_matches(req, live):
+    if live is None:
+        return False
+    k, v = _parse_requirement(req)
+    if k == "any":
+        return True
+    if k == "provider":
+        return live.get("provider_id") == v
+    if k == "not_provider":
+        return live.get("provider_id") is not None and live.get("provider_id") != v
+    if k == "model":
+        return live.get("model") == v
+    if k == "kind":
+        return live.get("kind") == v
+    if k == "capability":
+        return v in (live.get("capabilities") or [])
+    if k in ("family", "not_family"):
+        hay = ((live.get("provider_id") or "") + " " + (live.get("model") or "")).lower()
+        hit = v.lower() in hay
+        return hit if k == "family" else not hit
+    if k == "use":
+        return v.lower() in (live.get("use_note") or "").lower()
+    return False
+
+
+def _step_meta(step_id):
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT metadata FROM todo_steps WHERE id = %s", (step_id,))
+            r = cur.fetchone()
+    if not r:
+        return {}
+    m = r["metadata"]
+    return json.loads(m) if isinstance(m, str) else (m or {})
+
+
+def _dispatch_state(step_meta, live_rows, busy_nodes):
+    """(dispatchable, reason) for one ready step/work order.
+    Tenant steps are dispatchable grant-free when their tenant node's
+    live model satisfies the requirement. Grant steps need a free
+    pool node whose live model satisfies it."""
+    req = step_meta.get("model_requirement")
+    placement = step_meta.get("placement")
+    if isinstance(placement, str) and placement.startswith("tenant:"):
+        tnode = placement.split(":", 1)[1].strip()
+        live = live_rows.get(tnode)
+        if _requirement_matches(req, live):
+            return (True, None)
+        return (False, f"tenant node {tnode} is serving {live.get('provider_id') if live else 'nothing'}, which does not satisfy requirement {req or 'any'}")
+    satisfying = [n for n in SLOT_NODES if _requirement_matches(req, live_rows.get(n))]
+    if not satisfying:
+        return (False, f"no live model satisfies requirement {req or 'any'}")
+    free = [n for n in satisfying if n not in busy_nodes]
+    if not free:
+        return (False, f"nodes satisfying requirement {req or 'any'} are occupied ({', '.join(satisfying)})")
+    return (True, None)
+
+
+
+# Aging promotion thresholds (seconds at a level before the work is
+# treated as one level more urgent). L5 never ages - it is background
+# by definition; L2 does not age into L1 - L1 is a human channel, not
+# a priority a queue can earn.
+AGING_THRESHOLDS = {4: 7 * 86400, 3: 3 * 86400}
+
+
+def _cluster_mode(cur):
+    cur.execute("SELECT value FROM todo_settings WHERE key = 'cluster_mode'")
+    r = cur.fetchone()
+    if not r:
+        return "heating"
+    v = r["value"]
+    if isinstance(v, str):
+        try:
+            v = json.loads(v)
+        except Exception:
+            pass
+    return v if v in ("heating", "economy") else "heating"
+
+
+def _task_level_base(meta, created_ts, now_ts):
+    """(base_level, why_parts) from a task's own record: declared level
+    (task metadata, else template metadata, else L3); a due window
+    promotes to L2 unless the task is L1; aging promotes one level
+    past the per-level threshold (never for L1/L2/L5)."""
+    lvl = meta.get("level")
+    src = "declared on the task"
+    if lvl is None:
+        lvl = (meta.get("template_metadata") or {}).get("level")
+        src = "template default"
+    if lvl is None:
+        lvl, src = 3, "default"
+    try:
+        lvl = int(lvl)
+    except (TypeError, ValueError):
+        lvl, src = 3, "default"
+    if lvl < 1 or lvl > 5:
+        lvl, src = 3, "default"
+    parts = [f"L{lvl} ({src})"]
+    if lvl != 1 and meta.get("due_at"):
+        lvl = 2
+        parts.append("due window -> L2")
+    elif lvl in AGING_THRESHOLDS:
+        age = now_ts - created_ts
+        if age > AGING_THRESHOLDS[lvl]:
+            parts.append(f"aged {int(age // 86400)}d past the L{lvl} threshold -> L{lvl - 1}")
+            lvl -= 1
+    return lvl, parts
+
+
+def _effective_levels(cur):
+    """{task_id: (base, effective, why)} for every live task.
+    Inheritance: a task's effective level drops to the most urgent
+    level among live tasks waiting on it (transitively). L1 tasks are
+    never re-leveled and do not transmit. The mode gate reads BASE,
+    so inheritance can reorder L5 work in Heating but can never make
+    it dispatchable in Economy."""
+    cur.execute("SELECT id, created_at, metadata, depends_on FROM todo_tasks WHERE status NOT IN ('done','cancelled')")
+    rows = cur.fetchall()
+    now_ts = time.time()
+    base, why = {}, {}
+    for r in rows:
+        meta = _meta_of(r)
+        created = r["created_at"].timestamp() if r["created_at"] else now_ts
+        lvl, parts = _task_level_base(meta, created, now_ts)
+        base[str(r["id"])] = lvl
+        why[str(r["id"])] = parts
+    dependents = {}
+    for r in rows:
+        deps = r.get("depends_on") or []
+        if isinstance(deps, str):
+            deps = json.loads(deps)
+        for d in deps:
+            dependents.setdefault(str(d), []).append(str(r["id"]))
+    eff = dict(base)
+    for _ in range(len(rows) + 1):
+        changed = False
+        for tid, waiters in dependents.items():
+            if tid not in eff or base[tid] == 1:
+                continue
+            cands = [eff[w] for w in waiters if w in eff and base[w] != 1]
+            if cands and min(cands) < eff[tid]:
+                eff[tid] = min(cands)
+                changed = True
+        if not changed:
+            break
+    out = {}
+    for tid in base:
+        parts = list(why[tid])
+        if eff[tid] < base[tid]:
+            parts.append(f"inherits L{eff[tid]} from a live waiter")
+        out[tid] = (base[tid], eff[tid], "; ".join(parts))
+    return out
+
+
+
+def _hold_of_meta(meta):
+    h = (meta or {}).get("hold")
+    if isinstance(h, dict) and h.get("reason"):
+        return h
+    return None
+
+
+def _task_hold_map(cur):
+    """{task_id: hold} for every live task: its own metadata.hold, or
+    inherited from its project's metadata.hold (marked scope=project).
+    A hold is a HARD mechanical pause (madchaz, 2026-11-30): held work
+    is never dispatchable, and the dispatch pipeline refuses it."""
+    cur.execute("SELECT id, metadata FROM todo_projects WHERE status NOT IN ('done','cancelled')")
+    proj_holds = {}
+    for r in cur.fetchall():
+        h = _hold_of_meta(_meta_of(r))
+        if h:
+            proj_holds[str(r["id"])] = {**h, "scope": "project"}
+    cur.execute("SELECT id, project_id, metadata FROM todo_tasks WHERE status NOT IN ('done','cancelled')")
+    out = {}
+    for r in cur.fetchall():
+        h = _hold_of_meta(_meta_of(r))
+        if h:
+            out[str(r["id"])] = {**h, "scope": "task"}
+        elif str(r["project_id"]) in proj_holds:
+            out[str(r["id"])] = proj_holds[str(r["project_id"])]
+    return out
+
+
+def _task_hold(cur, task_id):
+    return _task_hold_map(cur).get(str(task_id))
+
+
+def _hold_reason_text(hold):
+    return (f"held ({hold.get('scope', 'task')} hold by {hold.get('by', '?')}): "
+            f"{hold.get('reason')}")
+
+
+# --- Fill + get-back (2026-12-01, madchaz design; files/l5-fill-getback-design-2026-12-01.md)
+# L5 chunks fill unclaimed pool nodes under revocable fill grants; when
+# foreground work needs a node back, the request itself is the reclaim
+# signal: request_slot queues a slot request (the hold), the chunk feed
+# stops (the fill gate sees the queued request as a claim), and the
+# reconciler grants + pokes when the node is actually ready.
+
+def _setting_int(cur, key, default):
+    cur.execute("SELECT value FROM todo_settings WHERE key = %s", (key,))
+    r = cur.fetchone()
+    if not r:
+        return default
+    v = r["value"]
+    if isinstance(v, str):
+        try:
+            v = json.loads(v)
+        except Exception:
+            return default
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _task_base_level(cur, task_id):
+    cur.execute("SELECT created_at, metadata FROM todo_tasks WHERE id = %s", (str(task_id),))
+    r = cur.fetchone()
+    if not r:
+        return 3
+    created = r["created_at"].timestamp() if r["created_at"] else time.time()
+    lvl, _parts = _task_level_base(_meta_of(r), created, time.time())
+    return lvl
+
+
+def _is_switch_step(cur, step_id):
+    """A step is a switch step when its template is model-switch or its
+    metadata carries switch_step: true (template v4+ marks it)."""
+    sm = _step_meta(str(step_id))
+    if sm.get("switch_step"):
+        return True
+    cur.execute("SELECT t.metadata FROM todo_steps s JOIN todo_tasks t ON t.id = s.task_id WHERE s.id = %s",
+                (str(step_id),))
+    r = cur.fetchone()
+    if not r:
+        return False
+    meta = _meta_of(r)
+    return meta.get("template") == "model-switch"
+
+
+def _default_stack_owed(cur):
+    """Pool nodes not serving the default stack. The default stack is
+    the orchestrator's own stack: the model live on db04, her tenant
+    node - if her model ever changes, db04's live record changes and
+    the default follows. Compared by MODEL, not provider id: each node
+    serves the same model under its own provider id (glimmer-db01 vs
+    glimmer-db04), so provider comparison would flag every node.
+    Derived at read time; no stored state."""
+    live = _live_catalog(cur)
+    dflt = live.get("db04") or {}
+    dmodel, dprov = dflt.get("model"), dflt.get("provider_id")
+    if not dmodel and not dprov:
+        return []
+    out = []
+    for n in SLOT_NODES:
+        lv = live.get(n) or {}
+        same = (lv.get("model") == dmodel) if dmodel else (lv.get("provider_id") == dprov)
+        if not same:
+            out.append({"node": n, "live_provider": lv.get("provider_id"),
+                        "live_model": lv.get("model"),
+                        "default_provider": dprov, "default_model": dmodel})
+    return out
+
+
+def _slot_request_row(r):
+    if r is None:
+        return None
+    out = dict(r)
+    for k in ("id", "work_order_id", "grant_id"):
+        if out.get(k) is not None:
+            out[k] = str(out[k])
+    for k in ("created_at", "updated_at", "poked_at"):
+        if out.get(k) is not None:
+            out[k] = out[k].isoformat()
+    return out
+
+
+def _refresh_slot_requests(cur):
+    """Lazy state hygiene for slot requests (mirrors _expire_held):
+    a granted request whose grant is gone and whose work order is
+    still open returns to queued (the get-back design: a poked grant
+    that expires unbound re-holds, never silently drops); a granted
+    request whose work order closed is cancelled."""
+    cur.execute("""
+        UPDATE todo_slot_requests SET state = 'cancelled', updated_at = now()
+        WHERE state = 'granted'
+          AND NOT EXISTS (SELECT 1 FROM todo_work_orders w
+                          WHERE w.id = work_order_id AND w.status = 'open')""")
+    cur.execute("""
+        UPDATE todo_slot_requests SET state = 'queued', grant_id = NULL,
+               node = NULL, poked_at = NULL, updated_at = now()
+        WHERE state = 'granted'
+          AND NOT EXISTS (SELECT 1 FROM todo_slot_grants g
+                          WHERE g.id = grant_id AND g.state IN ('held','bound'))""")
+
+
+def _maybe_queue_slot_request(work_order_id, candidates, requirement):
+    """The get-back hold. Called from request_slot when no candidate
+    could be granted. Queues a slot request and returns the held
+    response when AT LEAST ONE candidate is blocked by fill or by an
+    in-progress model switch - including madchaz's scenario, where one
+    node runs her own just-granted dispatch (firm) and the other runs
+    fill: the request waits, and fulfill_slot_request serves it from
+    whichever candidate frees first. With no fill/switch blocker at
+    all, today's bare slot-None behavior stands, byte for byte."""
+    if not candidates:
+        return None
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            _expire_held(cur)
+            live_rows = _live_catalog(cur)
+            switch_est = _setting_int(cur, "fill_switch_estimate_minutes", 30)
+            default_chunk = _setting_int(cur, "fill_default_chunk_minutes", 60)
+            blockers = []
+            for node in candidates:
+                cur.execute("SELECT * FROM todo_slot_grants WHERE node = %s AND state IN ('held','bound')", (node,))
+                g = cur.fetchone()
+                if not g:
+                    return None  # a candidate is actually free - not a hold case
+                cur.execute("SELECT step_id FROM todo_work_orders WHERE id = %s", (str(g["work_order_id"]),))
+                _bw = cur.fetchone()
+                bstep = str(_bw["step_id"]) if _bw else None
+                if g.get("grant_class") == "fill":
+                    fsm = _step_meta(bstep) if bstep else {}
+                    md = fsm.get("max_duration_minutes") or default_chunk
+                    anchor = g.get("bound_at") or g.get("created_at")
+                    elapsed = 0
+                    if anchor:
+                        elapsed = int((time.time() - anchor.timestamp()) // 60)
+                    expected = max(1, int(md) - elapsed)
+                    if not _requirement_matches(requirement, live_rows.get(node)):
+                        expected += switch_est  # her stack must be switched in after the chunk
+                    blockers.append(("fill", expected))
+                elif bstep and _is_switch_step(cur, bstep):
+                    blockers.append(("switch", switch_est))
+                # a firm blocker on another candidate does not prevent
+                # the get-back: the request is served by whichever
+                # candidate frees first (see docstring).
+            if not blockers:
+                return None  # no fill/switch blocker - today's behavior stands
+            blocker = "fill" if any(b == "fill" for b, _ in blockers) else "switch"
+            expected = min(e for _, e in blockers)
+            cur.execute("SELECT * FROM todo_slot_requests WHERE work_order_id = %s AND state = 'queued'", (work_order_id,))
+            existing = cur.fetchone()
+            if existing:
+                row = _slot_request_row(existing)
+            else:
+                try:
+                    with conn.transaction():
+                        cur.execute(
+                            "INSERT INTO todo_slot_requests (work_order_id, blocker, expected_minutes) VALUES (%s,%s,%s) RETURNING *",
+                            (work_order_id, blocker, expected))
+                        row = _slot_request_row(cur.fetchone())
+                except psycopg.errors.UniqueViolation:
+                    cur.execute("SELECT * FROM todo_slot_requests WHERE work_order_id = %s AND state = 'queued'", (work_order_id,))
+                    row = _slot_request_row(cur.fetchone())
+            return {"slot": None, "held": True, "slot_request_id": row["id"],
+                    "blocker": row["blocker"], "expected_minutes": row["expected_minutes"],
+                    "model_requirement": requirement,
+                    "reason": (f"grant held, grant expected within ~{row['expected_minutes']} minutes - "
+                               f"the node is {'running L5 fill' if row['blocker'] == 'fill' else 'mid-switch'}; "
+                               "do not retry and do not escalate: the slot will be granted and poked to you when the node is ready")}
+
+
+def _fill_gate(dispatchable, held, l5_switch, threshold):
+    """Switch-batch half of the fill gate (the claim half runs after
+    level ordering, at each _next_ready call site). l5_switch holds
+    (row, step_meta) pairs for ready L5 items whose requirement no live
+    node satisfies - they need a model switch before they can run.
+    A batch qualifies when its queued chunk-minutes for one requirement
+    reach the threshold; qualifying items move from held to
+    dispatchable and are marked in the returned fill_marks."""
+    fill_marks = {}
+    if not l5_switch:
+        return dispatchable, held, fill_marks
+    groups = {}
+    for (r, sm) in l5_switch:
+        eid = str(r.get("wo_id") or r.get("step_id"))
+        req = sm.get("model_requirement")
+        md = sm.get("max_duration_minutes")
+        if not md:
+            for h in held:
+                if h.get("work_order_id") == eid or h.get("step_id") == eid:
+                    h["reason"] = "fill gate: L5 step declares no max_duration_minutes - not fill-eligible"
+            continue
+        groups.setdefault(req, []).append((eid, r, sm, int(md)))
+    for req, items in groups.items():
+        total = sum(md for _, _, _, md in items)
+        if total >= threshold:
+            for (eid, r, sm, md) in items:
+                held[:] = [h for h in held
+                           if h.get("work_order_id") != eid and h.get("step_id") != eid]
+                dispatchable.append((r, sm))
+                fill_marks[eid] = {"switch_requirement": req}
+        else:
+            for (eid, r, sm, md) in items:
+                for h in held:
+                    if h.get("work_order_id") == eid or h.get("step_id") == eid:
+                        h["reason"] = (f"fill gate: switch batch for requirement {req} totals "
+                                       f"{total} queued chunk-minutes, below the {threshold}-minute switch threshold")
+    return dispatchable, held, fill_marks
+
+
+@mcp.tool(name="todo.set_cluster_mode")
+def set_cluster_mode(mode: str):
+    """Set the cluster mode (heating | economy) - madchaz's word,
+    recorded by the tool. Economy holds all L5 background work;
+    Heating releases it. The mode is read by next_ready's ordering
+    and named in its answer."""
+    auth = get_auth()
+    if not auth or auth.get("cls") != "orchestrator":
+        raise PermissionError("orchestrator required")
+    mode = str(mode).strip().lower()
+    if mode not in ("heating", "economy"):
+        raise ValueError("cluster mode must be 'heating' or 'economy'")
+    actor = (auth.get("binding") or {}).get("agent") or auth.get("cls")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO todo_settings (key, value, updated_at, updated_by) VALUES ('cluster_mode', %s::jsonb, now(), %s) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now(), updated_by = EXCLUDED.updated_by",
+                (json.dumps(mode), actor))
+    out = {"cluster_mode": mode, "set_by": actor}
+    if mode == "economy":
+        # The Heating -> Economy transition is the default-stack
+        # enforcement moment (2026-12-01): name every pool node that is
+        # off the default stack (the orchestrator's own model, read
+        # from db04's live record) so it can be switched back.
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                out["default_stack_owed"] = _default_stack_owed(cur)
+    return out
+
+
+@mcp.tool(name="todo.get_cluster_mode")
+def get_cluster_mode():
+    auth = get_auth()
+    if not auth or auth.get("cls") not in ("orchestrator", "validator"):
+        raise PermissionError("orchestrator or validator required")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT value, updated_at, updated_by FROM todo_settings WHERE key = 'cluster_mode'")
+            r = cur.fetchone()
+    if not r:
+        return {"cluster_mode": "heating", "updated_at": None, "updated_by": None}
+    v = r["value"]
+    if isinstance(v, str):
+        try:
+            v = json.loads(v)
+        except Exception:
+            pass
+    return {"cluster_mode": v, "updated_at": str(r["updated_at"]), "updated_by": r["updated_by"]}
+
+
+
+
+@mcp.tool(name="todo.set_hold")
+def set_hold(reason: str, task_id: Optional[str] = None, project_id: Optional[str] = None):
+    """Place a HARD mechanical hold on a task, or on a whole project
+    (every live task under it). Held work is never dispatchable:
+    next_ready files it under held with this reason, and
+    create_work_order / request_slot / start_work_order refuse it.
+    Closures are never blocked. The hold is madchaz's word, placed and
+    cleared through the orchestrator (todo.clear_hold)."""
+    auth = get_auth()
+    if not auth or auth.get("cls") != "orchestrator":
+        raise PermissionError("orchestrator required")
+    if bool(task_id) == bool(project_id):
+        raise ValueError("name exactly one of task_id or project_id")
+    reason = str(reason).strip()
+    if not reason:
+        raise ValueError("a hold requires a reason - it is the text next_ready shows")
+    actor = (auth.get("binding") or {}).get("agent") or auth.get("cls")
+    table = "todo_tasks" if task_id else "todo_projects"
+    target = task_id or project_id
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS ts")
+            hold = {"reason": reason, "by": actor, "at": cur.fetchone()["ts"]}
+            cur.execute(
+                f"UPDATE {table} SET metadata = COALESCE(metadata, '{{}}'::jsonb) || jsonb_build_object('hold', %s::jsonb), updated_at = now() WHERE id = %s RETURNING id",
+                (json.dumps(hold), target))
+            if not cur.fetchone():
+                raise ValueError(f"{'task' if task_id else 'project'} not found: {target}")
+    return {"held": str(target), "scope": "task" if task_id else "project", "hold": hold}
+
+
+@mcp.tool(name="todo.clear_hold")
+def clear_hold(task_id: Optional[str] = None, project_id: Optional[str] = None):
+    """Clear a hold placed by todo.set_hold, on madchaz's word.
+    Returns the hold that was in force, or None if there was none.
+    Clearing a project's hold does not clear holds placed on its
+    tasks directly."""
+    auth = get_auth()
+    if not auth or auth.get("cls") != "orchestrator":
+        raise PermissionError("orchestrator required")
+    if bool(task_id) == bool(project_id):
+        raise ValueError("name exactly one of task_id or project_id")
+    table = "todo_tasks" if task_id else "todo_projects"
+    target = task_id or project_id
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SELECT metadata FROM {table} WHERE id = %s", (target,))
+            row = cur.fetchone()
+            if not row:
+                raise ValueError(f"{'task' if task_id else 'project'} not found: {target}")
+            prior = _hold_of_meta(_meta_of(row))
+            if prior:
+                cur.execute(f"UPDATE {table} SET metadata = metadata - 'hold', updated_at = now() WHERE id = %s", (target,))
+    return {"cleared": str(target), "scope": "task" if task_id else "project", "was": prior}
+
+
+def _tag_state(cur, tag):
+    cur.execute("SELECT tag, description, born_with, retired_at FROM todo_capability_tags WHERE tag = %s", (tag,))
+    return cur.fetchone()
+
+
+def _apply_capabilities(cur, model_id, capabilities):
+    """Validate + register capability tags for a model being added.
+    capabilities: list of items, each a string tag or a dict
+    {tag, description}. Rules (madchaz, 2026-11-30): a tag is born only
+    here, with a long description in the same act; a retired tag revives
+    only with its original meaning (a different supplied description is
+    refused); a live tag's description is immutable. Returns
+    (tags, warnings). Raises ValueError on a rule breach."""
+    tags, warnings = [], []
+    for item in capabilities or []:
+        if isinstance(item, dict):
+            tag = (item.get("tag") or "").strip()
+            desc = (item.get("description") or "").strip()
+        else:
+            tag, desc = str(item).strip(), ""
+        if not tag:
+            raise ValueError("capability entries need a tag")
+        row = _tag_state(cur, tag)
+        if row is None:
+            if not desc:
+                raise ValueError(f"new capability tag '{tag}' needs a long description in the same call - tags are born with their meaning recorded (todo.list_capabilities shows what is valid)")
+            cur.execute("INSERT INTO todo_capability_tags (tag, description, born_with) VALUES (%s, %s, %s)", (tag, desc, model_id))
+        elif row["retired_at"] is not None:
+            if desc and desc != row["description"]:
+                raise ValueError(f"capability tag '{tag}' is retired with a different meaning ('{row['description']}') - a retired tag's short text is reserved; it can only be revived by the same capability, never redefined. Pick a new tag for a new meaning.")
+            cur.execute("UPDATE todo_capability_tags SET retired_at = NULL WHERE tag = %s", (tag,))
+            warnings.append(f"tag '{tag}' revived (was retired)")
+        else:
+            if desc and desc != row["description"]:
+                warnings.append(f"tag '{tag}' already has a description; the original stands (descriptions are immutable once born)")
+        tags.append(tag)
+    return tags, warnings
+
+
+def _retire_orphan_tags(cur, tags):
+    """After a model removal/update: any tag no remaining model carries
+    becomes retired (never deleted)."""
+    retired = []
+    for tag in tags or []:
+        cur.execute("SELECT count(*) AS n FROM todo_models WHERE %s = ANY(capabilities)", (tag,))
+        if cur.fetchone()["n"] == 0:
+            cur.execute("UPDATE todo_capability_tags SET retired_at = now() WHERE tag = %s AND retired_at IS NULL", (tag,))
+            retired.append(tag)
+    return retired
+
+
+def _model_row(r):
+    row = dict(r)
+    for k in ("created_at", "updated_at"):
+        if row.get(k) is not None:
+            row[k] = row[k].isoformat()
+    return row
+
+
+@mcp.tool(name="todo.list_capabilities")
+def list_capabilities(tag: Optional[str] = None):
+    """The capability reference table - 'what is valid'. Each tag has a
+    long description and the models currently carrying it. A tag is
+    valid for new requirements only while at least one model carries
+    it; retired tags keep their description and their short text is
+    reserved forever (they can be revived by the same capability,
+    never redefined). Tags are born only inside todo.add_model, with
+    their description - there is no standalone create-tag verb."""
+    auth = get_auth()
+    if not auth or auth.get("cls") not in ("orchestrator", "validator"):
+        raise PermissionError("orchestrator or validator required")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            if tag:
+                cur.execute("SELECT * FROM todo_capability_tags WHERE tag = %s", (tag,))
+            else:
+                cur.execute("SELECT * FROM todo_capability_tags ORDER BY tag")
             out = []
             for r in cur.fetchall():
                 row = dict(r)
-                for k in ("created_at", "updated_at"):
+                cur.execute("SELECT model_id FROM todo_models WHERE %s = ANY(capabilities) ORDER BY model_id", (row["tag"],))
+                row["models"] = [m["model_id"] for m in cur.fetchall()]
+                row["valid"] = row["retired_at"] is None and len(row["models"]) > 0
+                for k in ("created_at", "retired_at"):
                     if row.get(k) is not None:
                         row[k] = row[k].isoformat()
                 out.append(row)
             return out
 
 
+
+@mcp.tool(name="todo.list_models")
+def list_models():
+    """The model catalog: every registered model of any kind, with its
+    capabilities (tags - todo.list_capabilities describes them), its use
+    note (what the lab uses it for), and its serving record (where it
+    runs, how a switch happens, what a switch costs). LLM rows also
+    carry provider_id (= model_id), the opencode providerID children
+    are spawned with, and a live flag. The reconciler's provider
+    cross-check reads this view of the catalog, so registering a model
+    here is what makes it visible - no code edit. kind is an open
+    string: llm today; image, video, or a kind that does not exist yet
+    registers the same way."""
+    auth = get_auth()
+    if not auth or auth.get("cls") not in ("orchestrator", "validator"):
+        raise PermissionError("orchestrator or validator required")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""SELECT m.model_id, m.kind, m.node, m.model, m.capabilities,
+                m.use_note, m.serving, m.notes, m.created_at, m.updated_at,
+                (l.provider_id IS NOT NULL) AS live
+                FROM todo_models m
+                LEFT JOIN todo_node_live l ON l.provider_id = m.model_id AND l.node = m.node
+                ORDER BY m.kind, m.model_id""")
+            out = []
+            for r in cur.fetchall():
+                row = _model_row(r)
+                row["provider_id"] = row["model_id"] if row["kind"] == "llm" else None
+                out.append(row)
+            return out
+
+
 @mcp.tool(name="todo.add_model")
-def add_model(provider_id: str, node: str, model: Optional[str] = None, notes: Optional[str] = None):
-    """Register (or update) a provider in the slot provider registry:
-    provider_id is the opencode providerID children are spawned with;
-    node is the lab node that provider serves from (db01/db03/db04).
-    Registering a model here is what makes the reconciler's provider
-    cross-check see it - an unregistered provider whose name carries
-    no -dbNN suffix is invisible to the cross-check. Part of bringing
-    a model online (model-switch), not an afterthought."""
+def add_model(provider_id: str, node: Optional[str] = None, model: Optional[str] = None,
+              notes: Optional[str] = None, kind: str = "llm",
+              capabilities: Optional[List[Any]] = None, use_note: Optional[str] = None,
+              serving: Optional[Dict[str, Any]] = None):
+    """Register (or update) a model in the catalog. provider_id is the
+    model's id (for kind=llm, the opencode providerID children are
+    spawned with). kind is an OPEN string - llm, image, video, or a
+    kind that does not exist yet; the tool never enumerates kinds.
+    capabilities: tags from todo.list_capabilities, each either a tag
+    string or {"tag": ..., "description": ...}. A NEW tag must carry
+    its long description in this same call - tags are born here, with
+    their meaning, or not at all; there is no standalone create-tag
+    verb. use_note says what the lab uses this model for. serving
+    records where it runs and how it is switched, e.g.
+    {"mechanism": "llama-deployment", "switch_cost": "restart"}.
+    For kind=llm, node is required (the lab node the provider serves
+    from) and the provider must not already belong to another node.
+    Registering here is part of bringing a model online, not an
+    afterthought: the reconciler cross-check and requirement
+    validation read the catalog."""
     auth = get_auth()
     if not auth or auth.get("cls") != "orchestrator":
         raise PermissionError("orchestrator required")
-    if node not in SLOT_NODES:
-        raise ValueError(f"node must be one of {SLOT_NODES}")
     if not provider_id or not provider_id.strip():
         raise ValueError("provider_id required")
+    model_id = provider_id.strip()
+    kind = (kind or "llm").strip()
+    if kind == "llm":
+        if node is None:
+            raise ValueError("node is required for kind=llm (the node the provider serves from)")
+        if node not in TENANT_NODES:
+            raise ValueError(f"node must be one of {TENANT_NODES} (any real node may host a catalog model; the grant pool is a separate question)")
+        if capabilities is None:
+            capabilities = ["llm-text"]
+        if serving is None:
+            serving = {"mechanism": "llama-deployment", "switch_cost": "restart"}
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT node FROM todo_slot_providers WHERE provider_id = %s", (provider_id.strip(),))
+            cur.execute("SELECT kind, node, capabilities FROM todo_models WHERE model_id = %s", (model_id,))
             existing = cur.fetchone()
-            if existing and existing["node"] != node:
-                raise ValueError(f"provider {provider_id.strip()} is registered to {existing['node']}, not {node} - remove it first if it is really moving nodes (todo.remove_model)")
+            if existing and kind == "llm" and existing["node"] not in (None, node):
+                raise ValueError(f"model {model_id} is registered to {existing['node']}, not {node} - remove it first if it is really moving nodes (todo.remove_model)")
+            old_tags = list(existing["capabilities"]) if existing else []
+            tags, warnings = _apply_capabilities(cur, model_id, capabilities)
             cur.execute("""
-                INSERT INTO todo_slot_providers (provider_id, node, model, notes)
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (provider_id) DO UPDATE SET node = EXCLUDED.node, model = EXCLUDED.model, notes = EXCLUDED.notes, updated_at = now()
-                RETURNING provider_id, node, model, notes, created_at, updated_at""",
-                (provider_id.strip(), node, model, notes))
-            row = dict(cur.fetchone())
-            for k in ("created_at", "updated_at"):
-                if row.get(k) is not None:
-                    row[k] = row[k].isoformat()
-            return {"ok": True, "model": row}
+                INSERT INTO todo_models (model_id, kind, node, model, capabilities, use_note, serving, notes)
+                VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                ON CONFLICT (model_id) DO UPDATE SET kind = EXCLUDED.kind, node = EXCLUDED.node,
+                    model = EXCLUDED.model, capabilities = EXCLUDED.capabilities,
+                    use_note = EXCLUDED.use_note, serving = EXCLUDED.serving,
+                    notes = EXCLUDED.notes, updated_at = now()
+                RETURNING model_id, kind, node, model, capabilities, use_note, serving, notes, created_at, updated_at""",
+                (model_id, kind, node, model, tags, use_note, json.dumps(serving or {}), notes))
+            row = _model_row(cur.fetchone())
+            dropped = [t for t in old_tags if t not in tags]
+            retired = _retire_orphan_tags(cur, dropped) if dropped else []
+            return {"ok": True, "model": row, "warnings": warnings, "tags_retired": retired}
 
 
 @mcp.tool(name="todo.remove_model")
 def remove_model(provider_id: str):
-    """Remove a provider from the slot provider registry; the
-    reconciler stops cross-checking it from its next run (the -dbNN
-    suffix rule and the built-in defaults still apply). Returns the
-    removed row. An unknown provider_id is an error, so a typo never
+    """Remove a model from the catalog. Any capability tag the model
+    was the last carrier of becomes RETIRED in the same act: its
+    description is preserved and its short text stays reserved
+    forever - it can be revived only by the same capability, never
+    redefined (todo.list_capabilities shows the state). A model that
+    is live on a node cannot be removed - switch that node first
+    (todo.switch_model). An unknown id is an error, so a typo never
     passes silently."""
     auth = get_auth()
     if not auth or auth.get("cls") != "orchestrator":
@@ -2017,30 +3366,37 @@ def remove_model(provider_id: str):
             cur.execute("SELECT node FROM todo_node_live WHERE provider_id = %s", (provider_id,))
             live_row = cur.fetchone()
             if live_row:
-                raise ValueError(f"provider {provider_id} is the live provider on {live_row['node']} - switch that node to another provider first (todo.switch_model)")
-            cur.execute("DELETE FROM todo_slot_providers WHERE provider_id = %s RETURNING provider_id, node, model", (provider_id,))
+                raise ValueError(f"model {provider_id} is the live provider on {live_row['node']} - switch that node to another provider first (todo.switch_model)")
+            cur.execute("DELETE FROM todo_models WHERE model_id = %s RETURNING model_id, kind, node, model, capabilities", (provider_id,))
             row = cur.fetchone()
             if not row:
-                raise ValueError(f"provider not registered: {provider_id}")
-            return {"ok": True, "removed": dict(row)}
+                raise ValueError(f"model not registered: {provider_id}")
+            row = dict(row)
+            retired = _retire_orphan_tags(cur, list(row.get("capabilities") or []))
+            return {"ok": True, "removed": row, "tags_retired": retired}
 
 
 @mcp.tool(name="todo.switch_model")
 def switch_model(node: str, provider_id: str, model: Optional[str] = None, notes: Optional[str] = None):
-    """Switch a node's live model in ONE call: registers the provider
-    on that node if it is not registered yet and makes it the node's
-    live provider (todo_node_live), atomically, returning the previous
-    and the new live rows. This is the model-switch workflow's switch
-    step: call it after the endpoint serves the new model and
-    verifies, and again with the previous provider on a rollback -
-    the record never claims a model the endpoint is not serving.
-    From the moment this lands, request_slot answers with the new
-    live provider and refuses callers naming a different one. A
-    provider registered to a DIFFERENT node is refused - fix the
-    registry first (todo.add_model / todo.remove_model)."""
+    """Switch a node's live LLM in ONE call: registers the provider in
+    the catalog on that node if it is not registered yet and makes it
+    the node's live provider (todo_node_live), atomically, returning
+    the previous and the new live rows. The switch MECHANISM comes
+    from the model's serving record in the catalog (today:
+    llama-deployment - the workflow swaps the deployment, verifies the
+    endpoint serves the new model, then calls this; the record never
+    claims a model the endpoint is not serving). From the moment this
+    lands, request_slot answers with the new live provider and refuses
+    callers naming a different one. db04 is refused structurally: it
+    is a tenant node (orchestrator / Hindsight judgment / Chronoa),
+    never a switchable worker endpoint. A provider registered to a
+    DIFFERENT node is refused - fix the catalog first
+    (todo.add_model / todo.remove_model)."""
     auth = get_auth()
     if not auth or auth.get("cls") != "orchestrator":
         raise PermissionError("orchestrator required")
+    if node == "db04":
+        raise ValueError("db04 is a tenant node, not a switchable worker endpoint - its Glimmer is pinned by tenancy")
     if node not in SLOT_NODES:
         raise ValueError(f"node must be one of {SLOT_NODES}")
     if not provider_id or not provider_id.strip():
@@ -2053,14 +3409,16 @@ def switch_model(node: str, provider_id: str, model: Optional[str] = None, notes
             prev = dict(prev) if prev else None
             if prev and prev.get("updated_at") is not None:
                 prev["updated_at"] = prev["updated_at"].isoformat()
-            cur.execute("SELECT node FROM todo_slot_providers WHERE provider_id = %s", (provider_id,))
+            cur.execute("SELECT kind, node FROM todo_models WHERE model_id = %s", (provider_id,))
             reg = cur.fetchone()
-            if reg and reg["node"] != node:
-                raise ValueError(f"provider {provider_id} is registered to {reg['node']}, not {node} - fix the registry first (todo.add_model / todo.remove_model)")
+            if reg and reg["kind"] != "llm":
+                raise ValueError(f"model {provider_id} is kind={reg['kind']}, not an llm - only llm models serve node endpoints")
+            if reg and reg["node"] not in (None, node):
+                raise ValueError(f"provider {provider_id} is registered to {reg['node']}, not {node} - fix the catalog first (todo.add_model / todo.remove_model)")
             cur.execute("""
-                INSERT INTO todo_slot_providers (provider_id, node, model, notes)
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (provider_id) DO UPDATE SET model = EXCLUDED.model, notes = EXCLUDED.notes, updated_at = now()""",
+                INSERT INTO todo_models (model_id, kind, node, model, capabilities, serving, notes)
+                VALUES (%s, 'llm', %s, %s, ARRAY['llm-text'], '{"mechanism": "llama-deployment", "switch_cost": "restart"}'::jsonb, %s)
+                ON CONFLICT (model_id) DO UPDATE SET model = EXCLUDED.model, notes = EXCLUDED.notes, updated_at = now()""",
                 (provider_id, node, model, notes))
             cur.execute("""
                 INSERT INTO todo_node_live (node, provider_id, model)
@@ -2072,7 +3430,6 @@ def switch_model(node: str, provider_id: str, model: Optional[str] = None, notes
             if row.get("updated_at") is not None:
                 row["updated_at"] = row["updated_at"].isoformat()
             return {"ok": True, "node": node, "previous": prev, "live": row}
-
 
 @mcp.tool(name="todo.live_models")
 def live_models():
@@ -2150,4 +3507,26 @@ def render_composition(task_id: str):
             "steps": steps, "deviations": meta.get("deviations", [])}
 
 if __name__ == "__main__":
-    mcp.run(transport="http", host="0.0.0.0", port=TODO_PORT)
+    # 2026-12-02: transport hardening after the kurisu-todo OOM loop
+    # (56 OOMKilled/137 restarts in 23 h at the 1Gi cgroup limit).
+    #
+    # Root cause was session accumulation, not the app: the VM-side client
+    # (kurisu-todo-rightpane:src/tui.tsx) declared `let session = null` inside
+    # mcpCall(), so every poll did a fresh initialize and no session was ever
+    # DELETEd. With the transport default session_idle_timeout=1800 s the live
+    # pod accumulated StreamableHTTPServerTransport objects at ~27/min
+    # (10 -> 118 in 4 min, monotonic, zero released), each retaining a
+    # CancelScope, a Task, a memory-object-stream pair and its SessionMessages,
+    # which is what crossed the memory limit every ~10 min.
+    #
+    # stateless_http=True tears the transport down per request
+    # (streamable_http_manager: `finally: await http_transport.terminate()`),
+    # so no session state survives a call and no session id is required or
+    # returned. Measured after: anon memory flat under the same ~27 req/min
+    # client traffic instead of +45 MB/min.
+    #
+    # json_response=True returns the POST body as plain JSON instead of an SSE
+    # stream. It was tried first as a suspected leak fix and did NOT change the
+    # slope (3.4 MiB/call before and after), but it is cheaper and kept.
+    mcp.run(transport="http", host="0.0.0.0", port=TODO_PORT,
+            json_response=True, stateless_http=True)

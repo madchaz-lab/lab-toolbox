@@ -7,7 +7,7 @@
       "key": "reading_list",
       "name": "reading list with provenance",
       "owner": "kurisu-researcher",
-      "acceptance": "candidate list carries provenance: primary sources only, each URL opened and verified at capture; the list is reviewed before any ingestion, and the review and its source are recorded on this step",
+      "acceptance": "candidate list carries provenance: primary sources only, each URL opened and verified at capture; the list is reviewed before any ingestion, and the review and its source are recorded on this step. Notes-artifact discipline applies: any work order involving investigation, repair, or more than one attempt leaves ONE notes artifact markdown file set as work order artifact_path with sections Objective, Tried, Current state, Next step; worker updates notes BEFORE proposing done and BEFORE any pause/suspension; single-shot work orders exempt.",
       "depends_on": []
     },
     {
