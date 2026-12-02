@@ -121,6 +121,12 @@ MIGRATIONS = [
         "CREATE TABLE IF NOT EXISTS todo_slot_requests (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), work_order_id uuid NOT NULL, node text, blocker text NOT NULL, expected_minutes integer, state text NOT NULL DEFAULT 'queued', grant_id uuid, poked_at timestamptz, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now())",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_slot_requests_queued_wo ON todo_slot_requests (work_order_id) WHERE state = 'queued'",
      ]),
+    ("dispatch-model-opencode-key-2026-12-02",
+     "Dispatch model string (madchaz direction via Muse, 2026-12-02): todo_models.opencode_model records the model key each llm provider registers in opencode (e.g. glimmer-30b). request_slot and fulfill_slot_request answers now carry dispatch_model (provider_id + '/' + opencode_model) - the exact subagent model string - because the catalog model name (the GGUF identity) is not an opencode model id: composing provider + '/' + catalog name is refused by the subagent tool ('model is not available'), which cost the orchestrator two refused dispatches on 2026-12-02 once the grant began carrying the catalog name. Seeded glimmer-30b for the three production Glimmer providers.",
+     [
+        "ALTER TABLE todo_models ADD COLUMN IF NOT EXISTS opencode_model text",
+        "UPDATE todo_models SET opencode_model = 'glimmer-30b' WHERE model_id IN ('glimmer-db01','glimmer-db03','glimmer-db04') AND opencode_model IS NULL",
+     ]),
 ]
 
 def run_migrations():
@@ -2217,6 +2223,22 @@ def _live_model(cur, node):
     return r["model"] if r else None
 
 
+def _live_dispatch_model(cur, node):
+    """The exact opencode model string for a subagent spawn on this
+    node: provider_id + '/' + the provider's registered opencode model
+    key (todo_models.opencode_model). None when the live model's
+    catalog entry carries no key - the model is then not
+    dispatch-registered and the caller must not compose a string."""
+    cur.execute("""SELECT l.provider_id, m.opencode_model
+                   FROM todo_node_live l
+                   LEFT JOIN todo_models m ON m.model_id = l.provider_id
+                   WHERE l.node=%s""", (node,))
+    r = cur.fetchone()
+    if r and r.get("opencode_model"):
+        return r["provider_id"] + "/" + r["opencode_model"]
+    return None
+
+
 def _record_denial(entity_type, entity_id, guard, verb, reason, evidence):
     with get_conn() as conn:
         with conn.cursor() as cur:
@@ -2306,6 +2328,7 @@ def request_slot(work_order_id: str, mode: str = "dispatch", node: Optional[str]
             raise ValueError(f"tenant node {tnode} is serving {live.get('provider_id') if live else 'nothing'}, which does not satisfy this step's requirement {requirement or 'any'} - refusing to place the step on the wrong model")
         return {"placement": "tenant", "node": tnode, "grant_id": None, "grant": None,
                 "provider": live.get("provider_id"), "model": live.get("model"),
+                "dispatch_model": (live.get("provider_id") + "/" + live["opencode_model"]) if live.get("opencode_model") else None,
                 "model_requirement": requirement,
                 "note": "tenant step: spawn pinned on the tenant node, no slot grant - outside the worker pool and the dispatch cap"}
     # request_slot guard for pre-registered subagent_session_id
@@ -2387,6 +2410,7 @@ def request_slot(work_order_id: str, mode: str = "dispatch", node: Optional[str]
                         return {"grant_id": row["id"], "grant": row, "node": cand,
                                 "grant_class": row.get("grant_class", grant_class),
                                 "provider": _live_provider(cur, cand), "model": _live_model(cur, cand),
+                                "dispatch_model": _live_dispatch_model(cur, cand),
                                 "model_requirement": requirement}
                 except _pg.errors.UniqueViolation:
                     continue
@@ -2574,6 +2598,7 @@ def fulfill_slot_request(request_id: str):
                         return {"granted": True, "grant_id": grow["id"], "grant": grow,
                                 "node": cand, "work_order_id": str(req["work_order_id"]),
                                 "provider": _live_provider(cur, cand),
+                                "dispatch_model": _live_dispatch_model(cur, cand),
                                 "model_requirement": requirement}
                 except psycopg.errors.UniqueViolation:
                     continue
@@ -2697,7 +2722,7 @@ def _live_catalog(cur):
     """node -> live catalog row (provider, model, kind, capabilities,
     use) from todo_node_live joined to the catalog."""
     cur.execute("""SELECT l.node, l.provider_id, l.model, m.kind,
-                          m.capabilities, m.use_note
+                          m.capabilities, m.use_note, m.opencode_model
                    FROM todo_node_live l
                    LEFT JOIN todo_models m ON m.model_id = l.provider_id""")
     return {r["node"]: dict(r) for r in cur.fetchall()}
@@ -3326,7 +3351,7 @@ def list_models():
         raise PermissionError("orchestrator or validator required")
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("""SELECT m.model_id, m.kind, m.node, m.model, m.capabilities,
+            cur.execute("""SELECT m.model_id, m.kind, m.node, m.model, m.capabilities, m.opencode_model,
                 m.use_note, m.serving, m.notes, m.created_at, m.updated_at,
                 (l.provider_id IS NOT NULL) AS live
                 FROM todo_models m
@@ -3344,7 +3369,8 @@ def list_models():
 def add_model(provider_id: str, node: Optional[str] = None, model: Optional[str] = None,
               notes: Optional[str] = None, kind: str = "llm",
               capabilities: Optional[List[Any]] = None, use_note: Optional[str] = None,
-              serving: Optional[Dict[str, Any]] = None):
+              serving: Optional[Dict[str, Any]] = None,
+              opencode_model: Optional[str] = None):
     """Register (or update) a model in the catalog. provider_id is the
     model's id (for kind=llm, the opencode providerID children are
     spawned with). kind is an OPEN string - llm, image, video, or a
@@ -3358,7 +3384,12 @@ def add_model(provider_id: str, node: Optional[str] = None, model: Optional[str]
     {"mechanism": "llama-deployment", "switch_cost": "restart"}.
     For kind=llm, node is required (the lab node the provider serves
     from) and the provider must not already belong to another node.
-    Registering here is part of bringing a model online, not an
+    opencode_model is the model key the provider registers in
+    opencode (e.g. "glimmer-30b"): grant answers carry it composed as
+    dispatch_model (provider_id + '/' + opencode_model), the exact
+    string a subagent spawn takes. Omit it and the model serves but is
+    not dispatch-registered; on update, omitting it preserves the
+    stored key. Registering here is part of bringing a model online, not an
     afterthought: the reconciler cross-check and requirement
     validation read the catalog."""
     auth = get_auth()
@@ -3386,14 +3417,14 @@ def add_model(provider_id: str, node: Optional[str] = None, model: Optional[str]
             old_tags = list(existing["capabilities"]) if existing else []
             tags, warnings = _apply_capabilities(cur, model_id, capabilities)
             cur.execute("""
-                INSERT INTO todo_models (model_id, kind, node, model, capabilities, use_note, serving, notes)
-                VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                INSERT INTO todo_models (model_id, kind, node, model, capabilities, use_note, serving, notes, opencode_model)
+                VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)
                 ON CONFLICT (model_id) DO UPDATE SET kind = EXCLUDED.kind, node = EXCLUDED.node,
                     model = EXCLUDED.model, capabilities = EXCLUDED.capabilities,
                     use_note = EXCLUDED.use_note, serving = EXCLUDED.serving,
-                    notes = EXCLUDED.notes, updated_at = now()
-                RETURNING model_id, kind, node, model, capabilities, use_note, serving, notes, created_at, updated_at""",
-                (model_id, kind, node, model, tags, use_note, json.dumps(serving or {}), notes))
+                    notes = EXCLUDED.notes, opencode_model = COALESCE(EXCLUDED.opencode_model, todo_models.opencode_model), updated_at = now()
+                RETURNING model_id, kind, node, model, capabilities, use_note, serving, notes, opencode_model, created_at, updated_at""",
+                (model_id, kind, node, model, tags, use_note, json.dumps(serving or {}), notes, opencode_model))
             row = _model_row(cur.fetchone())
             dropped = [t for t in old_tags if t not in tags]
             retired = _retire_orphan_tags(cur, dropped) if dropped else []
