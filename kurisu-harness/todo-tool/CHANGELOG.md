@@ -46,6 +46,56 @@ counted, reported 1.6-2.3 GB against a 1 GiB limit) - read
 - Verified after the fix: with the same 34-51 `POST /mcp` per 30 s, pod anon
   memory held at 130-135 MB for the whole observation window, restart count 0.
 
+## 2026-12-01 - L5 fill + get-back; AGENTS.md history split
+
+Built by Muse at madchaz's direct instruction while Kurisu worked, dry-
+tested on database clones, then installed live (backups
+*.bak-20261201-fillgetback beside every replaced file).
+
+### server.py (build sha256 3dee307d...; 001cfbc7... with the 2026-12-02 transport line)
+- Fill grants: `todo_slot_grants.grant_class` (`firm` | `fill`). In Heating,
+  L5 work dispatches under fill grants on pool nodes the ready queue does
+  not claim; fill batches of model-switch steps gate on summed chunk
+  minutes against the `fill_switch_threshold_minutes` setting (default 60).
+  L5 steps require `max_duration_minutes` (create_step, template step_dag
+  and switch_step copies carry it).
+- Get-back slot requests: `todo_slot_requests`. When every candidate node
+  is blocked by fill grants or an in-progress model switch, request_slot
+  queues a slot request instead of returning a bare refusal; the slot
+  reconciler fulfills it when a node frees (the fulfilled grant is FIRM)
+  and pokes the orchestrator session through the heartbeat's POST path.
+  An expired unbound grant re-queues - a request is never dropped.
+- bind_slot supersede: a grant whose registered session has finished (its
+  last release reason starts with "session finished") may be bound to the
+  live successor session, stamped and commented ("bind supersede"). Every
+  other session mismatch still refuses.
+- Cancel guard: cancel_work_order / cancel_element refuse while a grant is
+  BOUND to the work order (force overrides, on record); held grants are
+  released by the cancel, and queued slot requests are cancelled with
+  their order.
+- Default stack: at a Heating-to-Economy transition, next_ready reports
+  `default_stack_owed` - pool nodes whose live model differs from the
+  default stack, compared by model, not provider id. next_ready also
+  gained the additive `slot_requests` key.
+- Verification before install: battery_v5_fill 37/37 on a clone;
+  battery_v4 identical old-vs-new (57/66, the 9 failures a pre-existing
+  battery-vs-clone artifact, proven by control run); reconciler drill 4/4
+  including a dry-poke. The live migration added `todo_slot_requests` and
+  `grant_class` with all 543 work orders intact.
+
+### Harness surfaces
+- AGENTS.md (sha256 dfd77926...): the preamble landing-note stack moved
+  verbatim to `behaviors/AGENTS-history.md` at madchaz's direction - the
+  rules file carries current rules only; section 1 onward is
+  byte-identical. The orchestrator prompt's header no longer cites an
+  AGENTS.md sha.
+- kurisu-mail (live, not mirrored in this repo): the same stateless fix,
+  `mcp.run(..., stateless_http=True)`. Its ConfigMap had drifted ahead of
+  its VM source (an extra `mail.mark_read` tool); the edit was based on
+  the live content, and source and ConfigMap are byte-identical again
+  (sha256 8d7af45b...). Verified at the protocol level: initialize returns
+  no `mcp-session-id`, tools/list answers with no session header.
+
 ## 2026-11-30 (late evening) - hard mechanical hold
 
 Directed by madchaz the same night, after the bake-off's arm-1 download
