@@ -5,6 +5,11 @@ mirrored harness surfaces. The live deployment runs from
 ~/projects/kurisu-todo on the orchestrator's VM; this directory is its
 published mirror. Entries before 2026-11-30 live in the git history.
 
+## 2026-12-02 (consolidation) - publishing standard consolidated in PUBLISHING.md; security scan enforces it
+- The publishing standard now lives in one place: kurisu-harness/PUBLISHING.md (full text); AGENTS.md 6.2b is its binding summary, and both READMEs point to it instead of restating parts. It folds in the standing rule that Secrets publish as inventory only (name, namespace, type, key names).
+- Security review (madchaz's direction): full-tree deep audit found no security information - no Secret manifests, no credential literals (every credential in the tree is a reference: env name, placeholder, Secret name + key, or a private-file path), no key material. History note per madchaz's ruling: pre-standard commits contain lab-specific values but no security information; the past is not rewritten, the standard governs the current tree and future pushes.
+- Enforcement: toolbox-assemble.sh now ends with a security scan (credential-shaped literals, private-key blocks, Secret manifests, surviving lab values) that fails the run - a publish carrying security information cannot ship through the standard path.
+
 ## 2026-12-02 (GitHub-ready pass) - publication sanitization; the GitHub-ready rule; install-procedure site validation
 - Hard rule (madchaz, 2026-12-02; AGENTS.md 6.2b): nothing is pushed to GitHub unless it is GitHub ready - no lab-specific information, a changelog entry in the same push, and install instructions current, with the installing agent validating every required site value with its user.
 - Sanitization: toolbox-assemble.sh now ends with a placeholder pass over the published tree (lab mail domain -> lab.example; service addresses -> 192.0.2.x documentation addresses keeping the lab's last octet; node hostnames -> node01..node04; the agent account name -> agent). Live files keep the real values; the mirrors no longer carry them. This push re-syncs the whole tree through the pass; opnsense-mcp's site values scrubbed the same way.
