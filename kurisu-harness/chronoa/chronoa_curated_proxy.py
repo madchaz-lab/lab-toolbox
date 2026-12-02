@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 UPSTREAM = os.environ.get(
     "CURATED_UPSTREAM",
-    "http://192.168.33.215:8888/mcp/chronoa-singlebank/",
+    "http://192.0.2.215:8888/mcp/chronoa-singlebank/",
 )
 PORT = int(os.environ.get("CURATED_PORT", "8891"))
 LOG_PATH = os.environ.get(

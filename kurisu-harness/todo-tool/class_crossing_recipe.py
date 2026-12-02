@@ -1,7 +1,7 @@
 import json, urllib.request
 
 BASE = "http://kurisu-todo.brains-containment.svc.cluster.local:8001/mcp"
-ORCH = open("/home/makise-kurisu/.secrets/kurisu-todo-orchestrator-token").read().strip()
+ORCH = open("/home/agent/.secrets/kurisu-todo-orchestrator-token").read().strip()
 
 class Client:
     def __init__(self, token):

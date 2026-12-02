@@ -14,7 +14,7 @@ TIMESTAMP=$(date -Iseconds)
 # 2026-11-30 incident was a closed session re-elected by a latest-activity
 # resolver in the start script, then fed by pane keystrokes that land in
 # whichever tab has focus.
-POINTER_FILE="/home/makise-kurisu/.local/state/kurisu/orchestrator-session"
+POINTER_FILE="/home/agent/.local/state/kurisu/orchestrator-session"
 ORCH_SID=""
 if [ -f "$POINTER_FILE" ]; then
   ORCH_SID=$(tr -d "[:space:]" < "$POINTER_FILE")
@@ -50,10 +50,10 @@ BUSY=$(ORCH_SID="$ORCH_SID" python3 - << 'PYEOF'
 import os, sqlite3, time
 try:
     sid = os.environ["ORCH_SID"]
-    db = sqlite3.connect("/home/makise-kurisu/.local/share/opencode/opencode.db")
+    db = sqlite3.connect("/home/agent/.local/share/opencode/opencode.db")
     now_ms = int(time.time() * 1000)
     try:
-        wake_ms = int(open("/home/makise-kurisu/.local/state/kurisu/heartbeat-last-wake").read().strip() or 0)
+        wake_ms = int(open("/home/agent/.local/state/kurisu/heartbeat-last-wake").read().strip() or 0)
     except Exception:
         wake_ms = 0
     wake_grace_ms = wake_ms + 180000 if wake_ms else 0
@@ -150,7 +150,7 @@ try:
     sec = json.loads(subprocess.run(["kubectl", "-n", "brains-containment", "get", "secret", "kurisu-mail-creds", "-o", "json"], capture_output=True, text=True, timeout=30).stdout)
     user = base64.b64decode(sec["data"]["username"]).decode()
     pw = base64.b64decode(sec["data"]["password"]).decode()
-    m = imaplib.IMAP4_SSL("192.168.27.210", 993, timeout=20)
+    m = imaplib.IMAP4_SSL("192.0.2.210", 993, timeout=20)
     m.login(user, pw)
     m.select("INBOX", readonly=True)
     typ, data = m.search(None, "UNSEEN")
@@ -217,7 +217,7 @@ WAKE_TEXT="$WAKE_TEXT The timer woke you; no worker return did - the loop stalle
 DELIVERY=$(WAKE_TEXT="$WAKE_TEXT" ORCH_SID="$ORCH_SID" python3 - << 'PYEOF'
 import json, os, urllib.request, base64
 try:
-    svc = json.load(open("/home/makise-kurisu/.local/state/opencode/service.json"))
+    svc = json.load(open("/home/agent/.local/state/opencode/service.json"))
     body = json.dumps({"text": os.environ["WAKE_TEXT"]}).encode()
     req = urllib.request.Request(svc["url"] + "/api/session/" + os.environ["ORCH_SID"] + "/prompt", data=body, method="POST", headers={"Content-Type": "application/json", "Authorization": "Basic " + base64.b64encode(("opencode:" + svc["password"]).encode()).decode()})
     with urllib.request.urlopen(req, timeout=20) as r:
@@ -229,7 +229,7 @@ PYEOF
 case "$DELIVERY" in
   http_2*)
     echo "$TIMESTAMP wake_sent api session=$ORCH_SID $DELIVERY orders=$ORDER_COUNT steps=$STEP_COUNT unread=$UNREAD" >> "$LOGFILE"
-    date +%s%3N > "/home/makise-kurisu/.local/state/kurisu/heartbeat-last-wake" || true
+    date +%s%3N > "/home/agent/.local/state/kurisu/heartbeat-last-wake" || true
     ;;
   *)
     echo "$TIMESTAMP wake_failed api session=$ORCH_SID $DELIVERY orders=$ORDER_COUNT steps=$STEP_COUNT unread=$UNREAD" >> "$LOGFILE"

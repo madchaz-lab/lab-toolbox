@@ -25,11 +25,11 @@ import sys
 import time
 import os
 
-sys.path.insert(0, "/home/makise-kurisu")
+sys.path.insert(0, "/home/agent")
 from class_crossing_recipe import Client, ORCH
 
-DB = "/home/makise-kurisu/.local/share/opencode/opencode.db"
-LOG = "/home/makise-kurisu/projects/kurisu-todo/reconciler.log"
+DB = "/home/agent/.local/share/opencode/opencode.db"
+LOG = "/home/agent/projects/kurisu-todo/reconciler.log"
 QUIET_RELEASE_MS = 30 * 60 * 1000
 ACTIVE_WINDOW_MS = 10 * 60 * 1000
 PROVIDER_NODE = {"glimmer-db01": "db01", "glimmer-db03": "db03", "glimmer-db04": "db04"}
@@ -82,8 +82,8 @@ def poke_orchestrator(text):
     import base64
     import urllib.request
     try:
-        sid = open("/home/makise-kurisu/.local/state/kurisu/orchestrator-session").read().strip()
-        svc = json.load(open("/home/makise-kurisu/.local/state/opencode/service.json"))
+        sid = open("/home/agent/.local/state/kurisu/orchestrator-session").read().strip()
+        svc = json.load(open("/home/agent/.local/state/opencode/service.json"))
     except Exception as e:
         log(f"POKE FAILED (no pointer/service record): {e}")
         return False
@@ -154,7 +154,7 @@ def session_facts(registry):
 def main():
     # serialize runs (timer + manual invocations must not double-release)
     import fcntl
-    lock = open("/home/makise-kurisu/projects/kurisu-todo/.reconciler.lock", "w")
+    lock = open("/home/agent/projects/kurisu-todo/.reconciler.lock", "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:

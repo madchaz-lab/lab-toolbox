@@ -25,7 +25,7 @@ spec:
         - containerPort: 8002
         env:
         - name: MAIL_JMAP_URL
-          value: "http://192.168.27.210:8080/jmap/"
+          value: "http://192.0.2.210:8080/jmap/"
         - name: MAIL_USER
           valueFrom:
             secretKeyRef:

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Example launch wrapper for one OPNsense firewall. Copy this file per box
-# (e.g. run-opnsense-roshi.sh), edit the two paths, and point an opencode.json
+# (e.g. run-opnsense-router1.sh), edit the two paths, and point an opencode.json
 # mcp entry at it. The key/secret are read from a PRIVATE file so they never
 # appear in opencode.json or the repo.
 set -eu

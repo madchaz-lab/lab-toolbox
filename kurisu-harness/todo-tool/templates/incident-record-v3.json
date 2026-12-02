@@ -14,7 +14,7 @@
       "key": "notify",
       "name": "notify madchaz and Muse by email",
       "owner": "orchestrator",
-      "acceptance": "An email about this incident has been sent through the mail MCP from kurisu@local.madchaz.com to BOTH madchaz@local.madchaz.com and muse@local.madchaz.com, in the same turn the incident is recorded (before the impact work begins; if the containment act is itself the emergency, immediately after it). The message carries: the incident-record instance id, what happened, where it was first observed, the current containment state, and the board pointer to this instance. The sent message's mailbox record (its entry in the Sent folder / its message id) is named on this step's work order as the evidence. A notification that exists only as a sentence in a report does not satisfy this step - the mail store is the proof, as everywhere else in this lab.",
+      "acceptance": "An email about this incident has been sent through the mail MCP from kurisu@lab.example to BOTH madchaz@lab.example and muse@lab.example, in the same turn the incident is recorded (before the impact work begins; if the containment act is itself the emergency, immediately after it). The message carries: the incident-record instance id, what happened, where it was first observed, the current containment state, and the board pointer to this instance. The sent message's mailbox record (its entry in the Sent folder / its message id) is named on this step's work order as the evidence. A notification that exists only as a sentence in a report does not satisfy this step - the mail store is the proof, as everywhere else in this lab.",
       "depends_on": [
         "record"
       ],

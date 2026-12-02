@@ -25,7 +25,7 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-HOME = "/home/makise-kurisu"
+HOME = "/home/agent"
 TOKEN = open(os.path.join(HOME, ".secrets/todo-executor-token")).read().strip()
 STATE_DIR = os.path.join(HOME, ".local/share/todo-executor")
 SNAP_DIR = os.path.join(STATE_DIR, "snapshots")
@@ -39,8 +39,8 @@ ROOTS = [os.path.realpath(p) for p in (
     os.path.join(HOME, "workspace"),
 )]
 ROOT_FILES = [os.path.join(HOME, "AGENTS.md"), os.path.join(HOME, ".config/opencode/opencode.json")]
-URL_PREFIXES = ("http://127.0.0.1:", "http://192.168.27.205:",
-                "http://192.168.33.206:", "http://192.168.33.215:")
+URL_PREFIXES = ("http://127.0.0.1:", "http://192.0.2.205:",
+                "http://192.0.2.206:", "http://192.0.2.215:")
 MCP_SERVERS = {"hindsight": "http://127.0.0.1:8892/mcp/kurisu/",
                "hindsight-chronoa": "http://127.0.0.1:8891/mcp/chronoa-singlebank/"}
 MCP_READ_TOOLS = {"recall"}

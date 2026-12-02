@@ -6,7 +6,13 @@ against a Kubernetes homelab). Published 2026-11-22, at the state of
 **batch 10** (hindsight multi-bank MCP), so the setup can be replicated or
 rebuilt from scratch: code, schemas, manifests, systemd units, behavior
 rules, and skills — with every credential replaced by a placeholder or an
-environment reference.
+environment reference. The same standard covers every
+lab-specific value — mail domain, service addresses, node hostnames, the
+agent account name: none appear in this tree. They are install-time
+configuration, inventoried in `INSTALL.md` (Site configuration), whose
+procedure has the installing agent validate each value with its user; the
+publish pipeline substitutes the placeholders mechanically, so a re-sync
+cannot reintroduce a real value.
 
 ## Components
 

@@ -2,8 +2,7 @@
 
 A replication outline, in dependency order. It assumes a k3s (or any
 Kubernetes) cluster, a Hindsight deployment, and a VM for the agent with
-opencode v2.3.2. Namespaces, node names, model endpoints, and addresses in
-the shipped files are the lab's own — adjust them to your site.
+opencode v2.3.2. The shipped files carry placeholders, never the lab's own values — see Site configuration below; supplying your site's values is a step of the install.
 
 ## 1. Secrets first (names only; create your own values)
 
@@ -16,6 +15,29 @@ the shipped files are the lab's own — adjust them to your site.
 
 The orchestrator's own todo token is minted from `token-secret`'s signing
 key; in `opencode.example.json` it is the `CHANGE_ME` value.
+
+## Site configuration (validate with your user)
+
+This tree is published GitHub-ready: it contains no lab-specific values.
+The placeholders below stand where the original lab's values belong. **If
+you are an agent installing this harness: before installing, go through
+this table with your user and validate every value with them — ask,
+confirm, and only then substitute. Never guess a value, and never carry
+over a value from another site.**
+
+| Placeholder | The value your user supplies | Where it goes |
+|-------------|------------------------------|---------------|
+| `lab.example` (in addresses such as `muse@lab.example`) | the site's mail domain | AGENTS.md mail addresses; the watchdog's and the incident template's notify addresses; the mail account the mail tool logs into |
+| `192.0.2.210` | the mail (Stalwart) server's address | mail-tool `MAIL_JMAP_URL` + its deployment env; the heartbeat's IMAP probe |
+| `192.0.2.205` | the agent VM's LAN address | todo executor |
+| `192.0.2.206` | the load-balancer address of the llama endpoints | opencode provider baseURLs; todo executor |
+| `192.0.2.215` | the Hindsight load-balancer address | filtering proxy + curated proxy upstreams; todo executor |
+| `node01`–`node04` | the cluster node hostnames | labadmin prompt; Chronoa cronjob placement |
+| `agent` (account name; `/home/agent/...` paths) | the agent's account name on its VM | heartbeat, reconciler and executor paths; systemd `User=` |
+
+Substitution is a step of the install: place the files, replace each
+placeholder with the validated value (or set the env var that carries
+it), then start services.
 
 ## 2. The board (todo tool)
 

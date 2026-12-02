@@ -7,7 +7,7 @@ from fastmcp import FastMCP
 
 mcp = FastMCP("kurisu-mail")
 
-MAIL_JMAP_URL = os.getenv("MAIL_JMAP_URL", "http://192.168.27.210:8080/jmap/")
+MAIL_JMAP_URL = os.getenv("MAIL_JMAP_URL", "http://192.0.2.210:8080/jmap/")
 MAIL_USER = os.getenv("MAIL_USER")
 MAIL_PASS = os.getenv("MAIL_PASS")
 

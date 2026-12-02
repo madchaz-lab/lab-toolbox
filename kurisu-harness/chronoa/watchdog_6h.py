@@ -25,10 +25,10 @@ THRESHOLD = timedelta(hours=6)
 STATE_DIR = os.path.expanduser("~/.local/share/chronoa-watchdog")
 STATE_FILE = os.path.join(STATE_DIR, "state.json")
 LOG_FILE = os.path.join(STATE_DIR, "watchdog.log")
-JMAP = "http://192.168.27.210:8080/jmap/"
-WELLKNOWN = "http://192.168.27.210:8080/.well-known/jmap"
-TO_ADDR = "madchaz@local.madchaz.com"
-TEST_ADDR = "muse@local.madchaz.com"
+JMAP = "http://192.0.2.210:8080/jmap/"
+WELLKNOWN = "http://192.0.2.210:8080/.well-known/jmap"
+TO_ADDR = "madchaz@lab.example"
+TEST_ADDR = "muse@lab.example"
 CORE = "urn:ietf:params:jmap:core"
 MAIL = "urn:ietf:params:jmap:mail"
 SUB = "urn:ietf:params:jmap:submission"

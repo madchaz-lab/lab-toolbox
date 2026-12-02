@@ -3,7 +3,7 @@ Description=Filtering proxy for Hindsight MCP (all banks; refuses clear_memories
 After=network-online.target
 
 [Service]
-ExecStart=/usr/bin/python3 /home/makise-kurisu/projects/filtering-proxy/filtering_proxy.py
+ExecStart=/usr/bin/python3 /home/agent/projects/filtering-proxy/filtering_proxy.py
 Restart=on-failure
 RestartSec=3
 

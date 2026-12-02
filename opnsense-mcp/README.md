@@ -91,12 +91,12 @@ them.
 
 ```json
 "mcp": {
-  "opnsense-roshi":   { "type": "local", "command": ["/path/to/run-opnsense-roshi.sh"] },
-  "opnsense-picolo":  { "type": "local", "command": ["/path/to/run-opnsense-picolo.sh"] }
+  "opnsense-router1":   { "type": "local", "command": ["/path/to/run-opnsense-router1.sh"] },
+  "opnsense-router2":  { "type": "local", "command": ["/path/to/run-opnsense-router2.sh"] }
 }
 ```
 
-The bundled wrappers (`run-opnsense-roshi.sh`, `run-opnsense-picolo.sh`) show the
+The bundled wrappers (`run-opnsense-router1.sh`, `run-opnsense-router2.sh`) show the
 pattern: `export` the env vars (reading the key/secret from a private file), then
 `exec .venv/bin/python server.py`. Edit the host + secret file path per box.
 Restart opencode so the new MCP servers load.

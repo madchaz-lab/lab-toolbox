@@ -29,7 +29,7 @@ The proxy holds no credentials: the client's Authorization header is
 forwarded to the upstream as-is.
 
 Env:
-  FILTER_UPSTREAM_HOST  upstream base (default http://192.168.33.215:8888)
+  FILTER_UPSTREAM_HOST  upstream base (default http://192.0.2.215:8888)
   FILTER_PORT           listen port on 127.0.0.1 (default 8892)
   FILTER_LOG            audit log path (default ~/projects/filtering-proxy/proxy.log)
 """
@@ -42,7 +42,7 @@ import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-UPSTREAM_HOST = os.environ.get("FILTER_UPSTREAM_HOST", "http://192.168.33.215:8888")
+UPSTREAM_HOST = os.environ.get("FILTER_UPSTREAM_HOST", "http://192.0.2.215:8888")
 PORT = int(os.environ.get("FILTER_PORT", "8892"))
 LOG_PATH = os.environ.get(
     "FILTER_LOG",

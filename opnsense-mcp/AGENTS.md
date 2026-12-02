@@ -1,8 +1,8 @@
 # OPNsense MCP — agent guide
 
 How to drive the OPNsense firewall with the `opnsense-*` MCP tools. One MCP
-server instance = one firewall. In this lab there are two: `opnsense-roshi`
-(192.168.27.8) and `opnsense-picolo` (192.168.27.9). Pick the server name to
+server instance = one firewall. In this lab there are two: `opnsense-router1`
+(192.0.2.8) and `opnsense-router2` (192.0.2.9). Pick the server name to
 match the box you intend to touch.
 
 ## Response shape
@@ -201,7 +201,7 @@ Exact tool names below (verified via `mcp.list_tools()`); every name is
   *stages* the rule — call `opnsense_apply_firewall` to push it live. Verified
   live: `{"interface":"opt1","ipprotocol":"inet","protocol":"any",
   "source_net":"192.168.50.0/24","destination_type":"this","target":"pass"}`
-  saved + applied cleanly on both roshi and picolo.
+  saved + applied cleanly on both router1 and router2.
 - **No-body POSTs send `{}`** so the request has a `Content-Length`; the
   OPNsense web frontend otherwise answers `411 Length Required`.
 - **Model-based `set` endpoints need a doubly-nested body.** Controllers
@@ -289,7 +289,7 @@ Exact tool names below (verified via `mcp.list_tools()`); every name is
   `"lock": "0"` on new items or deletion will refuse ("Interface locked").
   Changes go live on `reconfigure` — test on a spare box.
 - **Giving an interface an IP via the API is unreliable — use the WebUI form
-  + `reload_interface` (26.7, verified live on roshi opt1 / picolo).**
+  + `reload_interface` (26.7, verified live on router1 opt1 / router2).**
   `set_item/<ifname>` loads the existing config node and `setNodes()` only sets
   fields that already exist on it: if the node has no `type4`/`ipaddr`, those
   are **silently dropped** while other fields (e.g. `descr`) still persist.

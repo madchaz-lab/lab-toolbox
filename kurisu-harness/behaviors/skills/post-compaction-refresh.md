@@ -9,7 +9,7 @@ Primary detection is exact opencode v2 framing sentence:
 Fallback: compaction summary present in context at start of turn.
 
 ## Procedure
-1. Read AGENTS.md from disk `/home/makise-kurisu/AGENTS.md`. Compute sha256.
+1. Read AGENTS.md from disk `/home/agent/AGENTS.md`. Compute sha256.
 2. Re-read ~/skills/todo-tool.md in full - verb mechanics, credential classes, and the class-crossing recipe. A compaction drops them; board verbs called from summary memory refuse with "<class> required" or misroute. Do this before any board verb beyond reads. (Added 2026-11-22: the relaunched session hit compaction during its initial load and called propose_step_done through the tool surface twice before the skill was loaded by hand.)
 3. Read board via `todo.board_view` and in-flight element transition event log `todo.list_events`.
 4. Reflect on kurisu bank.

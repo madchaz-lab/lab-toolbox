@@ -4,8 +4,8 @@ After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=/home/makise-kurisu
-ExecStart=/usr/bin/python3 /home/makise-kurisu/projects/kurisu-todo/todo_executor.py
+WorkingDirectory=/home/agent
+ExecStart=/usr/bin/python3 /home/agent/projects/kurisu-todo/todo_executor.py
 Restart=on-failure
 RestartSec=5
 
