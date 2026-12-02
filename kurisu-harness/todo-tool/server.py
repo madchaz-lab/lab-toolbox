@@ -1506,7 +1506,18 @@ def _next_ready():
     order under it while the turn ended on a summary). The response
     discriminates on "kind": "work_order" (batch 8 shape plus kind) or
     "step" with action "create_work_order". ready_count counts items
-    of the returned kind."""
+    of the returned kind.
+
+    Dispatch-loop fields (2026-12-01, late, madchaz's direction): the
+    head also carries dispatchable_now - items in this answer that can
+    start on the current free pool, head included, counted by the same
+    node-consumption walk that applies the fill claim (tenant items
+    count without consuming a node) - dispatchable_after_head (that
+    count minus the head), and next_after_head (the next up-to-3
+    startable items, named). One read now shows whether the dispatch
+    duty continues past the head; AGENTS.md 6.8 makes dispatch a loop
+    discharged only by a fresh read returning no dispatchable head or
+    no free node it can use."""
     with get_conn() as conn:
         with conn.cursor() as cur:
             _expire_held(cur)
@@ -1587,19 +1598,24 @@ def _next_ready():
     # items (fill_marks) need any node. Tenant items never consume.
     _pool = list(free_nodes)
     _kept = []
+    _flags = []
     for _e in ordered:
         _r, _sm = _e[2], _e[3]
         _plc = _sm.get("placement")
         if isinstance(_plc, str) and _plc.startswith("tenant:"):
             _kept.append(_e)
+            _flags.append(True)
             continue
         _base = task_levels.get(str(_r["task_id"]), (3, 3, ""))[0]
         if _base != 5:
+            _got = False
             for _n in SLOT_NODES:
                 if _n in _pool and _requirement_matches(_sm.get("model_requirement"), live_rows.get(_n)):
                     _pool.remove(_n)
+                    _got = True
                     break
             _kept.append(_e)
+            _flags.append(_got)
             continue
         _eid = str(_r["wo_id"])
         if not _sm.get("max_duration_minutes"):
@@ -1622,6 +1638,7 @@ def _next_ready():
             fill_marks[_eid]["switch_node"] = _pool[0]
             _pool.remove(_pool[0])
             _kept.append(_e)
+            _flags.append(True)
             continue
         _sat = [n for n in _pool if _requirement_matches(_sm.get("model_requirement"), live_rows.get(n))]
         if not _sat:
@@ -1634,7 +1651,18 @@ def _next_ready():
             continue
         _pool.remove(_sat[0])
         _kept.append(_e)
+        _flags.append(True)
     ordered = _kept
+    _now = sum(1 for _f in _flags if _f)
+    _head_now = 1 if (_flags and _flags[0]) else 0
+    _after = []
+    for _e2, _f2 in list(zip(ordered, _flags))[1:]:
+        if not _f2:
+            continue
+        _after.append({"kind": "work_order", "work_order_id": str(_e2[2]["wo_id"]),
+                       "step_name": _e2[2]["step_name"], "task_name": _e2[2]["task_name"]})
+        if len(_after) >= 3:
+            break
     if ordered:
         # The step scan below only runs when no work order dispatches;
         # L1 steps (orchestrator-handled, most time-sensitive) and, in
@@ -1682,6 +1710,9 @@ def _next_ready():
                 "level": eff, "level_why": why, "cluster_mode": cluster_mode,
                 "ready_count": len(ordered),
                 "free_nodes": free_nodes,
+                "dispatchable_now": _now,
+                "dispatchable_after_head": _now - _head_now,
+                "next_after_head": _after,
                 "held": held, "level1_orchestrator": level1}
         if task_levels.get(str(first["task_id"]), (3, 3, ""))[0] == 5:
             head["fill"] = True
@@ -1755,19 +1786,24 @@ def _next_ready():
     # path - L5 steps surface only on unclaimed nodes.
     _pool = list(free_nodes)
     _kept = []
+    _flags = []
     for _e in ordered_steps:
         _r, _sm = _e[2], _e[3]
         _plc = _sm.get("placement")
         if isinstance(_plc, str) and _plc.startswith("tenant:"):
             _kept.append(_e)
+            _flags.append(True)
             continue
         _base = task_levels.get(str(_r["task_id"]), (3, 3, ""))[0]
         if _base != 5:
+            _got = False
             for _n in SLOT_NODES:
                 if _n in _pool and _requirement_matches(_sm.get("model_requirement"), live_rows.get(_n)):
                     _pool.remove(_n)
+                    _got = True
                     break
             _kept.append(_e)
+            _flags.append(_got)
             continue
         _eid = str(_r["step_id"])
         if not _sm.get("max_duration_minutes"):
@@ -1790,6 +1826,7 @@ def _next_ready():
             fill_marks_steps[_eid]["switch_node"] = _pool[0]
             _pool.remove(_pool[0])
             _kept.append(_e)
+            _flags.append(True)
             continue
         _sat = [n for n in _pool if _requirement_matches(_sm.get("model_requirement"), live_rows.get(n))]
         if not _sat:
@@ -1802,7 +1839,19 @@ def _next_ready():
             continue
         _pool.remove(_sat[0])
         _kept.append(_e)
+        _flags.append(True)
     ordered_steps = _kept
+    _now_s = sum(1 for _f in _flags if _f)
+    _head_now_s = 1 if (_flags and _flags[0]) else 0
+    _after_s = []
+    for _e2, _f2 in list(zip(ordered_steps, _flags))[1:]:
+        if not _f2:
+            continue
+        _after_s.append({"kind": "step", "step_id": str(_e2[2]["step_id"]),
+                         "step_name": _e2[2]["step_name"], "step_owner": _e2[2]["step_owner"],
+                         "task_name": _e2[2]["task_name"]})
+        if len(_after_s) >= 3:
+            break
     if not ordered_steps:
         if held:
             return {"kind": "held", "ready_count": 0,
@@ -1823,6 +1872,9 @@ def _next_ready():
             "level": eff, "level_why": why, "cluster_mode": cluster_mode,
             "ready_count": len(ordered_steps),
             "free_nodes": free_nodes,
+            "dispatchable_now": _now_s,
+            "dispatchable_after_head": _now_s - _head_now_s,
+            "next_after_head": _after_s,
             "held": held, "level1_orchestrator": level1}
     if task_levels.get(str(first["task_id"]), (3, 3, ""))[0] == 5:
         head["fill"] = True

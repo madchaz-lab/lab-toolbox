@@ -5,6 +5,45 @@ mirrored harness surfaces. The live deployment runs from
 ~/projects/kurisu-todo on the orchestrator's VM; this directory is its
 published mirror. Entries before 2026-11-30 live in the git history.
 
+## 2026-12-01 (late) - Dispatch loop: next_ready says what remains past the head
+
+### Cause
+Kurisu's first post-unpause turn dispatched one worker (db01) and ended
+with a summary claiming "free nodes db01/db03 are now occupied by the
+audit dispatch" - db03 was free and the next step was dispatchable.
+Transcript diagnosis: she reads next_ready's single dispatch head as
+the whole dispatch duty (one-shot, not a loop); every next_ready she
+saw that turn was embedded in a closure response, all pre-dispatch, and
+the summary was written from the stale pre-dispatch free_nodes list.
+The subagent tool's own "end your response" boilerplate after a spawn
+rewards the same stop. madchaz spotted it from the subagent counter.
+
+### Fix
+- Tool: the dispatch head now carries dispatchable_now (items in the
+  answer that can start on the current free pool, head included,
+  counted by the same node-consumption walk that applies the fill
+  claim; tenant items count without consuming), dispatchable_after_head
+  (that count minus the head), and next_after_head (the next up-to-3
+  startable items, named). server.py 074e106c.
+- Rules: AGENTS.md 6.8(2) and the orchestrator prompt's end-of-turn
+  rule now state it verbatim: dispatch is a loop, not an item - after
+  every dispatch, call todo.next_ready() again and dispatch the new
+  head until it returns no dispatch item or no free node it can use;
+  a closing report quotes free_nodes and occupancy from the read taken
+  after the turn's last dispatch, never from a pre-dispatch read.
+  AGENTS.md 65346824; the todo-tool skill's next_ready entry documents
+  the new fields. (The skill and prompt mirror copies had also drifted
+  behind live - they predate the fill/get-back build; re-synced from
+  live in this commit.)
+
+### Verification
+A/B on a throwaway clone of the live board (both pool nodes freed in
+the clone only): old and new servers return identical output on every
+pre-existing field; the new fields read dispatchable_now 2,
+dispatchable_after_head 1, next_after_head naming the following step.
+Live pod runs 074e106c, 0 restarts; by the time of the check Kurisu had
+already dispatched the second worker onto db03 under the pointer.
+
 ## 2026-12-02 - OOM fix: stateless MCP transport
 
 Diagnosed the live deployment's `OOMKilled`/exit-137 loop (56 restarts in

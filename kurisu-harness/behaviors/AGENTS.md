@@ -487,6 +487,14 @@ TRIGGER - COMPACTION: Primary detection is the exact opencode v2 framing sentenc
   choreography) before the turn ends. dispatch bucket, step: create
   its work order in the same turn, and dispatch it as well if a node
   is free.
+  Dispatch is a loop, not an item: the bucket names ONE head, and
+  dispatching it does not discharge the bucket. After every dispatch,
+  call todo.next_ready() again and dispatch the new head, repeating
+  until the check returns no dispatch item or no free node it can
+  use; the answer's dispatchable_after_head and next_after_head say
+  what remains past the head. A closing report quotes free_nodes and
+  occupancy from the read taken after the turn's last dispatch -
+  never from a pre-dispatch read.
   - closures owed: work them in the turn, oldest first - they need
   no slot. A closure that cannot land (a validator's findings
   outstanding, a guard refusing) is cited with its reason.
