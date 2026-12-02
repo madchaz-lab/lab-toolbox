@@ -5,6 +5,45 @@ mirrored harness surfaces. The live deployment runs from
 ~/projects/kurisu-todo on the orchestrator's VM; this directory is its
 published mirror. Entries before 2026-11-30 live in the git history.
 
+## 2026-12-02 - Skill fix: token transport rule, stateless fallback, tag-birth shape
+
+### Cause
+Kurisu's fresh session could not land the post-compaction refresh record:
+todo.append_comment failed repeatedly. Store evidence: the mint call's
+return value was discarded (bare call), the next append went out with no
+token, then the token was hand-typed as a string literal copied from the
+mint output and the server answered "invalid token: invalid signature".
+The skill's section 4 described mint and use as two separate steps and
+never said how the token travels between them; execute calls share no
+state, so read literally the skill leads to print-and-retype of a ~180
+character signed string - the same generation limit as the agent-name
+corruption the same morning, with worse odds.
+
+### Fix (skills/todo-tool.md only; no server change)
+- Section 4 gains the transport rule as step 3: mint and consume in ONE
+  execute block, the token held in a variable, never printed, copied or
+  retyped; a token that reaches the agent only as text is treated as
+  lost and re-minted in the block that uses it. The worked example is
+  rewritten in that shape. Proven live the same morning: a machine-
+  carried token presented against a different work order returns the
+  binding refusal ("worker bound to different work order"), which is
+  only reachable after the signature verifies.
+- Error decoder gains the "invalid token: invalid signature" entry:
+  a transport failure, not a credential failure.
+- The raw-HTTP fallback section no longer calls the MCP stateful: the
+  server has been stateless (stateless_http, plain JSON responses)
+  since the 2026-12-01 session-pile-up fix; no handshake, no sessions.
+- add_model tag birth corrected to the server's actual shape: a new
+  tag rides in the capabilities list as {"tag", "description"}; the
+  skill previously named a tag_descriptions parameter that does not
+  exist. The decoder entry now quotes the server's real message.
+- cancel_work_order's signature gains expected_revision (the server
+  has always accepted it; section 5 already covered it in prose).
+- Re-review: the skill's verb table was diffed mechanically against
+  the server's registered tools - all 54 match, none missing, none
+  phantom; TTLs (worker 4 h, step_owner/validator 60 min) and the
+  token-header priority order verified against the source.
+
 ## 2026-12-01 (late) - Dispatch loop: next_ready says what remains past the head
 
 ### Cause
