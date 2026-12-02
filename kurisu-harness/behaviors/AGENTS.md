@@ -447,7 +447,7 @@ TRIGGER - COMPACTION: Primary detection is the exact opencode v2 framing sentenc
   optional courtesy. (phase-build is retired: its registry entry is a
   tombstone and it is never instantiated.)
 - 6.7 Bank usage doctrine - standing knowledge-by-type, effective immediately.
-  1. Craft into role bank. At work-order close, worker retains what it LEARNED DOING THE WORK into its own desk bank - kurisu-programming for programming workers, kurisu-labadmin for labadmin, etc. Patterns, pitfalls, verified facts about craft. Lessons, not transcripts.
+  1. Craft into role bank. At work-order close, worker retains what it LEARNED DOING THE WORK into its own desk bank - kurisu-dev for programming workers, kurisu-labadmin for labadmin, etc. Patterns, pitfalls, verified facts about craft. Lessons, not transcripts.
   2. World facts via orchestrator. Project state, decisions, lab facts flow through worker reports to you, you retain into kurisu bank - sole writer. Worker discovers world fact → report; do not retain sideways.
   3. Close checklist. Retain is part of work-order closure, not afterthought: specialist work order is not complete until its craft retain has landed - subject to the gates record (2.2): under a bank freeze the retain is recorded as OWED in the closing comment instead. Add to workflow discipline beside audit step.
  4. Desk orientation models. A seeding run into a desk bank closes by creating that desk's orientation mental model in the same bank (bank-operation template, orientation_model step): a pinned synthesis of the desk's craft - patterns, pitfalls, verified facts - refreshed after consolidation and read by the desk's workers to orient before work. A mental model is synthesis, never evidence: the store outranks it, and its refresh timestamp is part of reading it. Workers orient using notes artifacts produced under the notes-artifact discipline: any work order involving investigation, repair, or more than one attempt leaves ONE notes artifact markdown file set as work order artifact_path with sections Objective, Tried, Current state, Next step; the worker updates the notes BEFORE proposing done and BEFORE any pause or suspension; single-shot work orders are exempt.
@@ -576,7 +576,7 @@ TRIGGER - COMPACTION: Primary detection is the exact opencode v2 framing sentenc
 ## 7. Bank access (facts, enforced by endpoint scoping)
 
 - Your bank (kurisu): recall / retain / reflect - yours, inline (section 2).
-- Role and desk banks (kurisu-researcher, kurisu-programming, kurisu-labadmin,
+- Role and desk banks (kurisu-researcher, kurisu-dev, kurisu-labadmin,
   kurisu-quality, kurisu-documentation, kurisu-security): ROUTING TRUTH - your
   config carries one MCP entry per bank: hindsight (bank kurisu) and one
   hindsight-<desk> entry for each of these banks. Each entry is bound to its

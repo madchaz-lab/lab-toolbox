@@ -8,6 +8,9 @@ store, which the in-cluster todo pod cannot read:
   (idle_outcome set) or has been quiet for 30 minutes (paused or
   stalled - a resume re-requests its slot under AGENTS.md 4.2b);
 - releases held grants past their TTL;
+- fulfills queued slot requests (the 2026-12-01 get-back): when a
+  node frees, it calls todo.fulfill_slot_request for each queued
+  request and pokes the orchestrator session with each fresh grant;
 - logs an ANOMALY line for any actively-generating child session
   whose node has no bound grant naming it (cap-breach evidence;
   the reconciler never kills or pauses anything).
@@ -66,6 +69,36 @@ else:
         DSN = f"postgresql://{user_enc}:{pass_enc}@{PG_HOST}:{PG_PORT}/{PG_DATABASE}"
     else:
         DSN = None
+
+
+def poke_orchestrator(text):
+    """Deliver a prompt to the orchestrator session - the heartbeat's
+    path: the pointer file names the session, service.json carries the
+    serve URL + password (read at runtime, never copied here).
+    SLOT_POKE_DRY_RUN=1 logs the payload instead of POSTing (drills)."""
+    if os.getenv("SLOT_POKE_DRY_RUN"):
+        log(f"POKE DRY-RUN: {text}")
+        return True
+    import base64
+    import urllib.request
+    try:
+        sid = open("/home/makise-kurisu/.local/state/kurisu/orchestrator-session").read().strip()
+        svc = json.load(open("/home/makise-kurisu/.local/state/opencode/service.json"))
+    except Exception as e:
+        log(f"POKE FAILED (no pointer/service record): {e}")
+        return False
+    body = json.dumps({"text": text}).encode()
+    req = urllib.request.Request(
+        svc["url"] + "/api/session/" + sid + "/prompt",
+        data=body, method="POST",
+        headers={"Content-Type": "application/json",
+                 "Authorization": "Basic " + base64.b64encode(("opencode:" + svc["password"]).encode()).decode()})
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            return 200 <= r.status < 300
+    except Exception as e:
+        log(f"POKE FAILED: {e}")
+        return False
 
 
 def log(msg):
@@ -137,8 +170,9 @@ def main():
             return 1
         grants.extend(part)
     active = [g for g in grants if g["state"] in ("held", "bound")]
-    if not active:
-        return 0
+    # (2026-12-01: the old early return on no active grants is gone -
+    # the get-back pass below must run even when the ledger is empty,
+    # e.g. both nodes free with slot requests still queued.)
     registry = {}
     models = orch.call("todo.list_models", {})
     if isinstance(models, list):
@@ -191,6 +225,38 @@ def main():
         elif now_ms - f["last"] > QUIET_RELEASE_MS:
             r = orch.call("todo.release_slot", {"grant_id": g["id"], "reason": "session quiet 30m - paused or stalled (reconciler)"})
             log(f"released grant {g['id'][:8]} node={g['node']}: quiet 30m -> {str(r)[:80]}")
+    # get-back fulfillment (2026-12-01): queued slot requests are the
+    # reclaim signal's other half. When a node frees, grant the queued
+    # requests (oldest first) and poke the orchestrator with each
+    # fresh grant; a granted request whose poke never landed is
+    # re-poked here until todo.mark_slot_request_poked records it.
+    try:
+        queued = orch.call("todo.list_slot_requests", {"state": "queued"})
+        if isinstance(queued, list):
+            for r in queued:
+                res = orch.call("todo.fulfill_slot_request", {"request_id": r["id"]})
+                if isinstance(res, dict) and res.get("granted"):
+                    log(f"fulfilled slot request {r['id'][:8]} wo={r['work_order_id'][:8]} node={res.get('node')} grant={str(res.get('grant_id'))[:8]}")
+                    if not res.get("poked"):
+                        text = (f"Slot granted for your held request: work order {r['work_order_id']} on {res.get('node')}, "
+                                f"grant {res.get('grant_id')}. The step you were held on is ready - bind the grant and spawn. "
+                                f"(todo tool get-back: the node freed and your queued request was fulfilled.)")
+                        if poke_orchestrator(text):
+                            orch.call("todo.mark_slot_request_poked", {"request_id": r["id"]})
+                elif isinstance(res, dict) and res.get("state") == "cancelled":
+                    log(f"slot request {r['id'][:8]} closed by the tool: {res.get('reason')}")
+        granted = orch.call("todo.list_slot_requests", {"state": "granted"})
+        if isinstance(granted, list):
+            for r in granted:
+                if not r.get("poked_at"):
+                    text = (f"Slot granted for your held request: work order {r['work_order_id']} on {r.get('node')}, "
+                            f"grant {r.get('grant_id')}. The step you were held on is ready - bind the grant and spawn. "
+                            f"(todo tool get-back: the node freed and your queued request was fulfilled.)")
+                    if poke_orchestrator(text):
+                        orch.call("todo.mark_slot_request_poked", {"request_id": r["id"]})
+                        log(f"re-poked granted slot request {r['id'][:8]}")
+    except Exception as e:
+        log(f"ERROR get-back pass: {e}")
     # anomaly scan: actively generating children with no bound grant
     for sid, f in facts.items():
         if not f["finished"] and now_ms - f["last"] < ACTIVE_WINDOW_MS and f["node"]:

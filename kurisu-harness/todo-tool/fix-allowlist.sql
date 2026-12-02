@@ -4,7 +4,7 @@ DECLARE
     allowed TEXT[] := ARRAY[
         'orchestrator',
         'kurisu-researcher',
-        'kurisu-programming',
+        'kurisu-dev',
         'kurisu-labadmin',
         'kurisu-conversation',
         'kurisu-quality',

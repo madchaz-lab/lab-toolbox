@@ -89,8 +89,8 @@ except Exception as e:
 
 DAG = [
     {"key": "plan", "name": "plan the build", "owner": "orchestrator", "depends_on": [], "acceptance": "spec manifest exists"},
-    {"key": "build_a", "name": "build module a", "owner": "kurisu-programming", "depends_on": ["plan"], "acceptance": "module a artifact exists"},
-    {"key": "build_b", "name": "build module b", "owner": "kurisu-programming", "depends_on": ["plan"], "acceptance": "module b artifact exists"},
+    {"key": "build_a", "name": "build module a", "owner": "kurisu-dev", "depends_on": ["plan"], "acceptance": "module a artifact exists"},
+    {"key": "build_b", "name": "build module b", "owner": "kurisu-dev", "depends_on": ["plan"], "acceptance": "module b artifact exists"},
     {"key": "audit", "name": "audit the build", "owner": "kurisu-quality", "depends_on": ["build_a", "build_b"], "acceptance": "audit verdict recorded"},
 ]
 
@@ -159,7 +159,7 @@ check("create_step on templated task works", bool(dev.get("id")), json.dumps(dev
 
 # --- work-order lifecycle on the plan step (owner: orchestrator) ---
 SO = mint("step_owner", {"agent": "orchestrator"})
-wo = call("todo.create_work_order", {"step_id": plan_step, "name": "write the spec", "assigned_worker": "kurisu-programming"}, SO)
+wo = call("todo.create_work_order", {"step_id": plan_step, "name": "write the spec", "assigned_worker": "kurisu-dev"}, SO)
 wo_id = wo.get("id")
 check("step_owner creates work order", bool(wo_id), json.dumps(wo)[:200])
 W_BAD = mint("worker", {"work_order_id": "00000000-0000-0000-0000-000000000000"})

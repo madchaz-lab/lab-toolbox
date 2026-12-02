@@ -13,7 +13,7 @@ bank work: closings, orientation, seeding, the post-compaction refresh path.
   runs through the filtering proxy (systemd user service
   kurisu-filtering-proxy on this VM), NOT the raw Hindsight service:
   hindsight -> /mcp/kurisu/, hindsight-researcher ->
-  /mcp/kurisu-researcher/, and likewise hindsight-programming,
+  /mcp/kurisu-researcher/, and likewise hindsight-dev,
   hindsight-labadmin, hindsight-conversation, hindsight-quality,
   hindsight-documentation, hindsight-security; hindsight-chronoa ->
   /mcp/chronoa-singlebank/. All paths are on 127.0.0.1:8892. Never

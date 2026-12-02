@@ -8,6 +8,22 @@ flock -n 200 || { echo "$(date -Iseconds) lock held" >> "$LOGFILE"; exit 0; }
 
 TIMESTAMP=$(date -Iseconds)
 
+# Orchestrator pointer (2026-11-30): the ONLY definition of which session is
+# the orchestrator. Set by hand when madchaz designates a session; read by
+# this script and by kurisu-tmux-start.sh. No store-guessing anywhere: the
+# 2026-11-30 incident was a closed session re-elected by a latest-activity
+# resolver in the start script, then fed by pane keystrokes that land in
+# whichever tab has focus.
+POINTER_FILE="/home/makise-kurisu/.local/state/kurisu/orchestrator-session"
+ORCH_SID=""
+if [ -f "$POINTER_FILE" ]; then
+  ORCH_SID=$(tr -d "[:space:]" < "$POINTER_FILE")
+fi
+if [ -z "$ORCH_SID" ]; then
+  echo "$TIMESTAMP no_pointer" >> "$LOGFILE"
+  exit 0
+fi
+
 # Busy check: the opencode store is the only real signal, and session_v2's
 # own bookkeeping is not it - twice on 2026-11-19 the gate read idle over live
 # work (a suspended row's fresh time_updated faked activity in the morning;
@@ -22,22 +38,50 @@ TIMESTAMP=$(date -Iseconds)
 # OR any non-suspended session row updated in the last 900s (loose fallback).
 # A suspended worker produces no messages, so a stall still surfaces ~4 min
 # after the work stops moving.
-BUSY=$(python3 - << 'PYEOF'
-import sqlite3, time
+# (2026-12-02, madchaz-approved fix): the wake POST itself refreshes the
+# orchestrator row and can leave outcome 'interrupted' standing, so branches
+# user_driving / session_active re-read the heartbeat's own wake as madchaz
+# driving and throttled wakes to ~one per 40 min. The delivery path now
+# records each wake's epoch-ms in ~/.local/state/kurisu/heartbeat-last-wake;
+# a row update within 180s after a recorded wake is wake-caused and cannot
+# satisfy either branch - user_driving requires activity newer than the
+# wake window, i.e. a real turn, not a refreshed timestamp.
+BUSY=$(ORCH_SID="$ORCH_SID" python3 - << 'PYEOF'
+import os, sqlite3, time
 try:
+    sid = os.environ["ORCH_SID"]
     db = sqlite3.connect("/home/makise-kurisu/.local/share/opencode/opencode.db")
     now_ms = int(time.time() * 1000)
-    running = db.execute("select count(*) from session_v2 where parent_id is not null and idle_outcome is null and time_suspended is null").fetchone()[0]
-    msg_latest = db.execute("select max(time_updated) from session_message").fetchone()[0] or 0
-    orch = db.execute("select idle_outcome, time_updated from session_v2 where parent_id is null order by time_updated desc limit 1").fetchone()
-    latest = db.execute("select max(time_updated) from session_v2 where time_suspended is null").fetchone()[0] or 0
+    try:
+        wake_ms = int(open("/home/makise-kurisu/.local/state/kurisu/heartbeat-last-wake").read().strip() or 0)
+    except Exception:
+        wake_ms = 0
+    wake_grace_ms = wake_ms + 180000 if wake_ms else 0
+    rows = db.execute("select id, parent_id, idle_outcome, time_suspended, time_updated from session_v2").fetchall()
+    children = {}
+    for r in rows:
+        children.setdefault(r[1], []).append(r[0])
+    subtree = set()
+    stack = [sid]
+    while stack:
+        cur = stack.pop()
+        if cur in subtree:
+            continue
+        subtree.add(cur)
+        stack.extend(children.get(cur, []))
+    by_id = {r[0]: r for r in rows}
+    running = sum(1 for r in rows if r[0] in subtree and r[0] != sid and r[2] is None and r[3] is None)
+    marks = ",".join("?" * len(subtree)) if subtree else "NULL"
+    msg_latest = db.execute("select max(time_updated) from session_message where session_id in (%s)" % marks, tuple(subtree)).fetchone()[0] or 0
+    orch = by_id.get(sid)
+    latest = max((r[4] or 0) for r in rows if r[0] in subtree) if subtree else 0
     if running > 0:
         print("child_running")
     elif now_ms - msg_latest < 240000:
         print("message_active")
-    elif orch and orch[0] == "interrupted" and now_ms - orch[1] < 1800000:
+    elif orch and orch[2] == "interrupted" and now_ms - orch[4] < 1800000 and orch[4] > wake_grace_ms:
         print("user_driving")
-    elif now_ms - latest < 900000:
+    elif now_ms - latest < 900000 and latest > wake_grace_ms:
         print("session_active")
     else:
         print("idle")
@@ -142,7 +186,6 @@ if [ "$ORDER_COUNT" -eq 0 ] && [ "$STEP_COUNT" -eq 0 ] && [ "$UNREAD" = "unknown
   exit 0
 fi
 
-TMUX_SESSION="kurisu"
 WAKE_TEXT="[HEARTBEAT - BACKSTOP] Wake reason:"
 if [ "$ORDER_COUNT" -gt 0 ]; then
   if [ -n "$ORDER_DETAIL" ]; then
@@ -167,11 +210,29 @@ if [ "$UNREAD" != "unknown" ] && [ "$UNREAD" -gt 0 ]; then
 fi
 WAKE_TEXT="$WAKE_TEXT The timer woke you; no worker return did - the loop stalled, or you ended a turn into a wait. If an unresolved breakpoint stands, remain halted and answer with the breakpoint and its fresh citation. Otherwise resume the loop from the board."
 
-if tmux has-session -t "$TMUX_SESSION" 2>/dev/null; then
-  tmux send-keys -t "${TMUX_SESSION}:0" "$WAKE_TEXT" Enter
-  echo "$TIMESTAMP wake_sent orders=$ORDER_COUNT steps=$STEP_COUNT unread=$UNREAD" >> "$LOGFILE"
-else
-  echo "$TIMESTAMP error tmux_missing" >> "$LOGFILE"
-fi
-
+# Delivery (2026-11-30): addressed to the pointer session through the
+# opencode serve API - never pane keystrokes (they land in whichever tab has
+# focus, which is how wakes reached a closed session). service.json carries
+# the serve URL and password; read at runtime, never copied into this script.
+DELIVERY=$(WAKE_TEXT="$WAKE_TEXT" ORCH_SID="$ORCH_SID" python3 - << 'PYEOF'
+import json, os, urllib.request, base64
+try:
+    svc = json.load(open("/home/makise-kurisu/.local/state/opencode/service.json"))
+    body = json.dumps({"text": os.environ["WAKE_TEXT"]}).encode()
+    req = urllib.request.Request(svc["url"] + "/api/session/" + os.environ["ORCH_SID"] + "/prompt", data=body, method="POST", headers={"Content-Type": "application/json", "Authorization": "Basic " + base64.b64encode(("opencode:" + svc["password"]).encode()).decode()})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        print("http_%d" % r.status)
+except Exception as e:
+    print("failed_" + type(e).__name__)
+PYEOF
+)
+case "$DELIVERY" in
+  http_2*)
+    echo "$TIMESTAMP wake_sent api session=$ORCH_SID $DELIVERY orders=$ORDER_COUNT steps=$STEP_COUNT unread=$UNREAD" >> "$LOGFILE"
+    date +%s%3N > "/home/makise-kurisu/.local/state/kurisu/heartbeat-last-wake" || true
+    ;;
+  *)
+    echo "$TIMESTAMP wake_failed api session=$ORCH_SID $DELIVERY orders=$ORDER_COUNT steps=$STEP_COUNT unread=$UNREAD" >> "$LOGFILE"
+    ;;
+esac
 exit 0

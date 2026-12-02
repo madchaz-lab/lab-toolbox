@@ -26,19 +26,35 @@ class Client:
         self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
         raw = self._post({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                           "params": {"name": tool, "arguments": args}})
+        # Response shape depends on the server: SSE servers prefix each
+        # event with "data:", while a json_response=True server (the todo
+        # server since 2026-12-01) answers with one plain JSON body.
+        # Accept both (fixed 2026-12-01 by Muse, at madchaz's direction).
         for line in raw.splitlines():
             if line.startswith("data:"):
-                d = json.loads(line[5:])
-                if d.get("error"):
-                    return {"error": d["error"]}
-                c = d.get("result", {}).get("content", [])
-                if c and c[0].get("type") == "text":
-                    t = c[0]["text"]
-                    try:
-                        return json.loads(t)
-                    except Exception:
-                        return t
+                r = self._extract(json.loads(line[5:]))
+                if r is not None:
+                    return r
+        try:
+            r = self._extract(json.loads(raw))
+            if r is not None:
+                return r
+        except Exception:
+            pass
         return {"error": "no result"}
+
+    @staticmethod
+    def _extract(d):
+        if d.get("error"):
+            return {"error": d["error"]}
+        c = d.get("result", {}).get("content", [])
+        if c and c[0].get("type") == "text":
+            t = c[0]["text"]
+            try:
+                return json.loads(t)
+            except Exception:
+                return t
+        return None
 
 orch = Client(ORCH)
 

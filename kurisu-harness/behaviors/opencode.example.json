@@ -23,7 +23,9 @@
       "name": "Glimmer - db01 via MetalLB VIP",
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
-        "baseURL": "http://192.168.33.206:10021/v1"
+        "baseURL": "http://192.168.33.206:10021/v1",
+        "headerTimeout": 2400000,
+        "timeout": 3600000
       }
     },
     "glimmer-db03": {
@@ -40,7 +42,9 @@
       "name": "Glimmer - db03 via MetalLB VIP",
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
-        "baseURL": "http://192.168.33.206:10023/v1"
+        "baseURL": "http://192.168.33.206:10023/v1",
+        "headerTimeout": 2400000,
+        "timeout": 3600000
       }
     },
     "glimmer-db04": {
@@ -57,7 +61,9 @@
       "name": "Glimmer - db04 via MetalLB VIP",
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
-        "baseURL": "http://192.168.33.206:10024/v1"
+        "baseURL": "http://192.168.33.206:10024/v1",
+        "headerTimeout": 2400000,
+        "timeout": 3600000
       }
     }
   },
@@ -80,14 +86,14 @@
       "type": "remote",
       "url": "http://127.0.0.1:8892/mcp/kurisu-researcher/"
     },
-    "hindsight-programming": {
+    "hindsight-dev": {
       "enabled": true,
       "headers": {
         "Authorization": "Bearer {env:HINDSIGHT_TENANT_KEY}"
       },
       "oauth": false,
       "type": "remote",
-      "url": "http://127.0.0.1:8892/mcp/kurisu-programming/"
+      "url": "http://127.0.0.1:8892/mcp/kurisu-dev/"
     },
     "hindsight-labadmin": {
       "enabled": true,
@@ -242,10 +248,10 @@
         }
       ]
     },
-    "kurisu-programming": {
+    "kurisu-dev": {
       "mode": "subagent",
       "description": "Programming specialist. Builds and fixes code, tests before claiming.",
-      "system": "{file:./agents/kurisu-programming.md}",
+      "system": "{file:./agents/kurisu-dev.md}",
       "model": "glimmer-db03/glimmer-30b",
       "variant": "medium",
       "permissions": [

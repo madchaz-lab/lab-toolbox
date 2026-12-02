@@ -2,6 +2,7 @@
 -- PostgreSQL database dump
 --
 
+\restrict OG94DIg9gNlei9CGJz0LpiudoQ8UiA2SqZMSSIcYMlRE2GsOVWJbxUxCStQJ6zp
 
 -- Dumped from database version 17.11 (Debian 17.11-1.pgdg13+2)
 -- Dumped by pg_dump version 17.11 (Debian 17.11-1.pgdg13+2)
@@ -84,7 +85,7 @@ DECLARE
     allowed TEXT[] := ARRAY[
         'orchestrator',
         'kurisu-researcher',
-        'kurisu-programming',
+        'kurisu-dev',
         'kurisu-labadmin',
         'kurisu-conversation',
         'kurisu-quality',
@@ -553,4 +554,5 @@ ALTER TABLE ONLY public.todo_tasks
 -- PostgreSQL database dump complete
 --
 
+\unrestrict OG94DIg9gNlei9CGJz0LpiudoQ8UiA2SqZMSSIcYMlRE2GsOVWJbxUxCStQJ6zp
 

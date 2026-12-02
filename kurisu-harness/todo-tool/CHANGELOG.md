@@ -5,6 +5,11 @@ mirrored harness surfaces. The live deployment runs from
 ~/projects/kurisu-todo on the orchestrator's VM; this directory is its
 published mirror. Entries before 2026-11-30 live in the git history.
 
+## 2026-12-02 (later) - seat rename kurisu-programming -> kurisu-dev; heartbeat busy-gate fix; mirror re-sync
+- Rename (madchaz's order; applied by Muse, 2026-12-02): the programming seat's name kept gaining a space in the orchestrator's generation ("kurisu- programming", a model token prior) and opencode refused every dispatch. Seat renamed kurisu-dev across opencode config + agent file, MCP entry hindsight-dev, a new empty Hindsight bank kurisu-dev (old bank preserved untouched), todo ALLOWED_AGENTS and the DB validate_metadata_agent trigger, 16 open steps and 15 current template versions; AGENTS.md, orchestrator prompt, todo-tool and hindsight skills reworded. Serve registry verified live after the change (kurisu-dev listed, old name absent; no restart needed).
+- Heartbeat: the busy gate counted the heartbeat's own wakes as user_driving (each wake POST refreshes the orchestrator row), throttling wakes to ~1 per 40 min. Deliveries now record epoch-ms to ~/.local/state/kurisu/heartbeat-last-wake; user_driving / session_active require activity newer than wake + 180 s. Verified on a fabricated store (wart reproduced under the old predicate; patched predicate reads idle; a genuine recent turn still reads user_driving) and by a live tick.
+- Mirrors re-synced from live via toolbox-assemble.sh (it now copies kurisu-dev.md): the heartbeat mirror had lagged behind the 2026-11-30 pointer change; slot_reconciler, class_crossing_recipe, the todo deployment manifest, the chronoa cronjob and the opencode example (2026-12-01 headerTimeout settings) also caught up.
+
 ## 2026-12-02 - Skill fix: token transport rule, stateless fallback, tag-birth shape
 
 ### Cause

@@ -274,7 +274,7 @@ COMMENTABLE_ENTITY_TYPES = ALLOWED_ENTITY_TYPES | {"template"}
 ALLOWED_AGENTS = {
     "orchestrator",
     "kurisu-researcher",
-    "kurisu-programming",
+    "kurisu-dev",
     "kurisu-labadmin",
     "kurisu-conversation",
     "kurisu-quality",
