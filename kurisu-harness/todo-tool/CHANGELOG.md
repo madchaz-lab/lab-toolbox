@@ -5,6 +5,18 @@ mirrored harness surfaces. The live deployment runs from
 ~/projects/kurisu-todo on the orchestrator's VM; this directory is its
 published mirror. Entries before 2026-11-30 live in the git history.
 
+## 2026-12-09 (published-mirror sync) - server.py synced with the live ConfigMap
+
+- The published mirror lagged the live deployment. server.py now matches
+  the running ConfigMap (brains-containment/kurisu-todo-code), which is
+  authoritative: the stateless HTTP MCP transport (json_response +
+  stateless_http - the session-accumulation fix that ended the OOM loop)
+  and the 2026-12-07 grant-pool update (three pool nodes; the comment
+  block in the file records the reasoning). todo_executor.py and
+  slot_reconciler.py are synced with the VM working copy that runs them.
+- No behavior change at the tool boundary beyond the 2026-12-02 entry
+  below; this entry is the mirror catching up.
+
 ## 2026-12-02 (dispatch model fix) - grant answers carry dispatch_model, the exact opencode model string
 - Cause: request_slot answers carried the catalog model name (the GGUF identity). The orchestrator composed provider + '/' + catalog name as the subagent model and opencode refused twice ("model is not available") - the registered opencode ID is provider + '/' + the provider's short model key (glimmer-db03/glimmer-30b). The dispatch surface had changed shape under her (the grant began carrying the catalog name with the 2026-11-30 live-model work) while her dispatch habit predated it; the tool boundary refused cleanly and no bad dispatch landed.
 - Fix (Muse, at madchaz's direction): todo_models.opencode_model records each llm provider's opencode model key (migration dispatch-model-opencode-key-2026-12-02; seeded glimmer-30b for the three Glimmer providers). request_slot (pool + tenant answers) and fulfill_slot_request now carry dispatch_model, composed server-side; add_model accepts opencode_model (an update omitting it preserves the stored key); list_models surfaces it. The todo skill states the verbatim rule: the subagent model argument is the grant's dispatch_model, never a composed string; null means not dispatch-registered - stop and surface.

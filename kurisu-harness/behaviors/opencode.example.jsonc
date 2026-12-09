@@ -1,0 +1,430 @@
+// ============================================================================
+// kurisu-harness v2 — opencode.jsonc          [REVIEWED — landing probes noted]
+//
+// Upgrades the VM's live config (mid-migration state: qwen4 providers already
+// in place, but nine hindsight banks routed through the 127.0.0.1:8892
+// filtering proxy, no v2 policies, v1-shaped per-agent permissions) onto the
+// v2 foundation. What changed, and why:
+//
+//   1. MEMORY — single bank, no proxy. The nine hindsight MCP entries of the
+//      old config (one per desk-bank, all via the filtering proxy) collapse
+//      to TWO entries pointing DIRECTLY at the Hindsight service:
+//      `hindsight` (Kurisu's single main bank) and `hindsight-chronoa`
+//      (Chronoa's bank, read-only for Kurisu). The proxy is RETIRED: its
+//      routing job dies with the banks; its safety job moves to `policies`.
+//
+//   2. POLICIES (new, top-level). Binary `tool.use` denies replace BOTH the
+//      old per-agent prose denies AND the proxy: the destructive trio
+//      (clear_memories / delete_bank / clear_mental_model) is denied on
+//      both hindsight entries for every agent — never prompts, overrides
+//      saved approvals. Additionally every write verb is denied on the
+//      chronoa entry, realizing the read-only requirement (plan §3,
+//      AGENTS.md §5, skills/memory.md).
+//      Format verified against the v2 policies docs: `tool.use` resources
+//      are `<permission-action>:<value>`, and an MCP tool's permission
+//      action is `<server>_<tool>` (hyphens kept), so `hindsight-chronoa_*`
+//      is correct. Tool names verified against the LIVE server's
+//      tools/list (hindsight-mcp-server 1.3.1, 2026-12-08): 36 bare-name
+//      tools, 16 reads + 20 writes; all 20 writes are denied on chronoa.
+//
+//   3. PERMISSIONS (new top-level). The seat model, mechanically: deny all
+//      `subagent` launches, allow only the `kurisu-*` seats and
+//      `validator`. Per-seat permissions (shell/edit scope, MCP denies)
+//      live in the AGENT FILE frontmatter, not here — see the Agents note
+//      below. Built-in `general` and `explore` cannot be launched by any
+//      agent, at any depth.
+//
+//   4. COMPACTION retuned for the 262144 strata window: the old absolute
+//      buffer (41072) / keep (8000) was sized for the ~100k-class glimmer
+//      window; now a percentage buffer (the v2 default, scales with the
+//      window) plus a larger keep, background writing on (v2 field,
+//      verified against the compaction docs).
+//
+//   5. PROVIDERS: glimmer-db01/03/04 and qwen38-27b-db01 dropped; the three
+//      qwen4 strata providers kept, model key shortened to `qwen4-35b-a3b`,
+//      an `xhigh` reasoning variant added. Default model: qwen4 on the
+//      orchestrator's node (db04).
+//
+//   6. V2 field shapes: MCP servers live under `mcp.servers` (v1: directly
+//      under `mcp`), and there is no `enabled` field; `plugin` renamed
+//      `plugins`; `permissions`/`policies` are ordered rule/statement lists.
+//
+// AGENTS — defined as agent files (agents/*.md frontmatter + body), NOT in
+// this config: v2 native shape, and one definition source per agent. At
+// landing the agent files go to the agent-file locations
+// (~/.config/opencode/agents/ globally or the project's .opencode/agents/);
+// `default_agent` resolves against them by file-derived id.
+//
+// LANDING PROBES (verify on the live version before/after cutover):
+//   - Code Mode: docs state nested tools "enforce their own rules", so the
+//     `tool.use` denies should reach hindsight calls made through `execute`;
+//     confirm with one probe call to a denied verb (expect "Blocked by
+//     configuration policy").
+//   - `xhigh` variant: verify the strata chat template accepts
+//     reasoning_effort=xhigh before assigning it to a seat.
+//   - model key: the config key here is the SHORT `qwen4-35b-a3b`; the
+//     todo catalog's dispatch_model registrations must carry the same key
+//     (re-register at cutover if they hold the long name).
+//
+// SITE VALUES: every lab-specific endpoint, path, and secret is placeholdered
+// and marked `SITE VALUE` below (192.0.2.x documentation addresses / CHANGE_ME
+// / {env:...}), per the GitHub-ready publishing standard. Replace each marked
+// value at install time and verify it against the site before use.
+// ============================================================================
+{
+  "$schema": "https://opencode.ai/config.json",
+
+  // Default model — qwen4 on the orchestrator's node (db04, the tenant seat).
+  // Provider/model key `qwen4-35b-a3b` is defined in `providers` below.
+  "model": "qwen4-db04/qwen4-35b-a3b",
+
+  // Default primary agent: Kurisu herself.
+  "default_agent": "orchestrator",
+
+  // --------------------------------------------------------------------------
+  // Top-level permissions — the seat model, mechanically.
+  //
+  // Replaces the v1 prose rule "the built-in general subagent is not a seat".
+  // `subagent` resource = target agent ID; last matching rule wins, so:
+  // deny everything, then allow only the seats. The built-in `general`
+  // (and any other non-seat agent, e.g. `explore`) cannot be launched by
+  // any agent, at any depth. Rules are ordered broad -> exception.
+  // --------------------------------------------------------------------------
+  "permissions": [
+    { "action": "subagent", "resource": "*", "effect": "deny" },
+    { "action": "subagent", "resource": "kurisu-*", "effect": "allow" },
+    { "action": "subagent", "resource": "validator", "effect": "allow" }
+  ],
+
+  // --------------------------------------------------------------------------
+  // Policies — binary denies, applied after agent rules and saved approvals.
+  // Never prompt; never grant; no path around them. This is the enforcement
+  // layer that replaces the retired filtering proxy and the v1 per-agent
+  // deny prose. A denied call stays in the opencode log; it is not a board
+  // incident (ruling, 2026-12-08).
+  //
+  // `tool.use` resource format: <permission-action>:<permission-resource>.
+  // MCP tools check action `<server>_<tool>` against resource `*`; server
+  // names keep their hyphens, so the chronoa entry's tools are
+  // `hindsight-chronoa_<tool>`.
+  // --------------------------------------------------------------------------
+  "policies": [
+    // --- The destructive trio, on BOTH hindsight entries, for every agent. ---
+    // These tools exist on the direct Hindsight surface (the proxy used to
+    // strip them from the catalog); memory removal is by invalidation only.
+    { "action": "tool.use", "resource": "hindsight_clear_memories:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "hindsight_delete_bank:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "hindsight_clear_mental_model:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "hindsight-chronoa_clear_memories:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "hindsight-chronoa_delete_bank:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "hindsight-chronoa_clear_mental_model:*", "effect": "deny" },
+
+    // --- Chronoa's bank is READ-ONLY for Kurisu: every write verb denied. ---
+    // Realizes plan §3 / AGENTS.md §5 / skills/memory.md ("every write verb
+    // is policy-denied at the config level"). Reads stay available on the
+    // chronoa entry: recall, reflect, list_*, get_*, search_pages,
+    // get_page_tree, get_bank, list_operations, get_operation.
+    //
+    // VERIFIED 2026-12-08 against the live Hindsight server's tools/list
+    // (hindsight-mcp-server 1.3.1): 36 tools, bare names (no server prefix),
+    // 16 reads + 20 writes. The 20 denies below cover every write verb,
+    // including cancel_operation — a write path into bank state even though
+    // Kurisu cannot create chronoa operations; the read-only guarantee is
+    // absolute, so it is denied too. Tool names confirmed: retain,
+    // sync_retain, update_memory, invalidate_memory, delete_document,
+    // create/update/delete/refresh_mental_model, create/delete_directive,
+    // create_page_folder, create_page, update/delete_page_node, update_bank,
+    // clear_memories, delete_bank, clear_mental_model, cancel_operation.
+    { "action": "tool.use", "resource": "hindsight-chronoa_retain:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "hindsight-chronoa_sync_retain:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "hindsight-chronoa_update_memory:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "hindsight-chronoa_invalidate_memory:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "hindsight-chronoa_delete_document:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "hindsight-chronoa_create_mental_model:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "hindsight-chronoa_update_mental_model:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "hindsight-chronoa_delete_mental_model:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "hindsight-chronoa_refresh_mental_model:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "hindsight-chronoa_create_directive:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "hindsight-chronoa_delete_directive:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "hindsight-chronoa_create_page_folder:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "hindsight-chronoa_create_page:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "hindsight-chronoa_update_page_node:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "hindsight-chronoa_delete_page_node:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "hindsight-chronoa_update_bank:*", "effect": "deny" },
+    { "action": "tool.use", "resource": "hindsight-chronoa_cancel_operation:*", "effect": "deny" }
+  ],
+
+  // --------------------------------------------------------------------------
+  // Compaction — retuned for the 262144 strata window.
+  //
+  // The v1 tuning (buffer: 41072 absolute, keep: 8000) was sized for the
+  // ~100k-class glimmer window. On the 262144 window:
+  //   - buffer "15%" keeps ~39k tokens free; automatic compaction starts at
+  //     ~85% full (~222k of 262144). A percentage scales if the window ever
+  //     changes; the old absolute number did not.
+  //   - keep.tokens 24000 (~3x the old 8000): long-horizon goal runs benefit
+  //     from more exact recent detail beside the structured summary.
+  //   - background writing keeps compaction from pausing the session.
+  // --------------------------------------------------------------------------
+  "compaction": {
+    "auto": true,
+    "background": true,
+    "buffer": "15%",
+    "keep": {
+      "tokens": 24000
+    }
+  },
+
+  // --------------------------------------------------------------------------
+  // Providers — the qwen4 strata pool (db01 / db03 / db04 for now; pool
+  // membership is configuration and becomes db01/db02/db03 after the
+  // hardware upgrade — the switch is a config change, not a redesign).
+  //
+  // All three entries are identical except the SITE VALUE endpoint; they are
+  // written out in full on purpose so a site can reorder or drop nodes
+  // without editing model definitions.
+  //
+  // Dropped from the old config: glimmer-db01/db03/db04 and qwen38-27b-db01
+  // (pre-strata inference; gone with the model migration).
+  // --------------------------------------------------------------------------
+  "providers": {
+    "qwen4-db01": {
+      "name": "Qwen4 35B-A3B (Strata, db01)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        // SITE VALUE — db01's strata endpoint (host:port). Placeholder:
+        // 192.0.2.x is a documentation address. Replace with the real
+        // strata LB endpoint and verify with GET <baseURL>/models.
+        "baseURL": "http://192.0.2.101:10027/v1",
+        // Generous timeouts for long prefills on the 262k window (values
+        // carried over from the pre-migration glimmer providers).
+        "headerTimeout": 2400000,
+        "timeout": 3600000
+      },
+      "models": {
+        "qwen4-35b-a3b": {
+          // modelID must match the model name the strata engine serves
+          // (verify: GET <baseURL>/models). The config KEY is deliberately
+          // the short `qwen4-35b-a3b`.
+          "modelID": "qwen4-35b-a3b-ud-iq3_xxs",
+          "name": "Qwen4 35B-A3B UD-IQ3_XXS (db01 Strata, MoE 3B active, vision)",
+          "capabilities": {
+            "tools": true,
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "maxTokensField": "max_tokens"
+          },
+          "limit": {
+            "context": 262144,
+            "output": 8192
+          },
+          "variants": [
+            { "id": "off", "body": { "chat_template_kwargs": { "reasoning_effort": "off" } } },
+            { "id": "low", "body": { "chat_template_kwargs": { "reasoning_effort": "low" } } },
+            { "id": "high", "body": { "chat_template_kwargs": { "reasoning_effort": "high" } } },
+            // xhigh: added in this draft — verify the engine accepts
+            // reasoning_effort=xhigh before assigning it to a seat.
+            { "id": "xhigh", "body": { "chat_template_kwargs": { "reasoning_effort": "xhigh" } } }
+          ]
+        }
+      }
+    },
+
+    "qwen4-db03": {
+      "name": "Qwen4 35B-A3B (Strata, db03)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        // SITE VALUE — db03's strata endpoint (host:port). See db01 note.
+        "baseURL": "http://192.0.2.103:10026/v1",
+        "headerTimeout": 2400000,
+        "timeout": 3600000
+      },
+      "models": {
+        "qwen4-35b-a3b": {
+          "modelID": "qwen4-35b-a3b-ud-iq3_xxs",
+          "name": "Qwen4 35B-A3B UD-IQ3_XXS (db03 Strata, MoE 3B active, vision)",
+          "capabilities": {
+            "tools": true,
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "maxTokensField": "max_tokens"
+          },
+          "limit": {
+            "context": 262144,
+            "output": 8192
+          },
+          "variants": [
+            { "id": "off", "body": { "chat_template_kwargs": { "reasoning_effort": "off" } } },
+            { "id": "low", "body": { "chat_template_kwargs": { "reasoning_effort": "low" } } },
+            { "id": "high", "body": { "chat_template_kwargs": { "reasoning_effort": "high" } } },
+            { "id": "xhigh", "body": { "chat_template_kwargs": { "reasoning_effort": "xhigh" } } }
+          ]
+        }
+      }
+    },
+
+    "qwen4-db04": {
+      "name": "Qwen4 35B-A3B (Strata, db04)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        // SITE VALUE — db04's strata endpoint (host:port). See db01 note.
+        // db04 is the orchestrator's node today; post-upgrade it drops to
+        // its single remaining card and the tenant seat moves elsewhere —
+        // update the top-level `model` and the orchestrator's pin with it.
+        "baseURL": "http://192.0.2.104:10025/v1",
+        "headerTimeout": 2400000,
+        "timeout": 3600000
+      },
+      "models": {
+        "qwen4-35b-a3b": {
+          "modelID": "qwen4-35b-a3b-ud-iq3_xxs",
+          "name": "Qwen4 35B-A3B UD-IQ3_XXS (db04 Strata, MoE 3B active, vision)",
+          "capabilities": {
+            "tools": true,
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+          "compatibility": {
+            "reasoningField": "reasoning_content",
+            "maxTokensField": "max_tokens"
+          },
+          "limit": {
+            "context": 262144,
+            "output": 8192
+          },
+          "variants": [
+            { "id": "off", "body": { "chat_template_kwargs": { "reasoning_effort": "off" } } },
+            { "id": "low", "body": { "chat_template_kwargs": { "reasoning_effort": "low" } } },
+            { "id": "high", "body": { "chat_template_kwargs": { "reasoning_effort": "high" } } },
+            { "id": "xhigh", "body": { "chat_template_kwargs": { "reasoning_effort": "xhigh" } } }
+          ]
+        }
+      }
+    }
+  },
+
+  // --------------------------------------------------------------------------
+  // MCP servers — SIX entries: two direct hindsight banks + kubernetes +
+  // ssh-mcp + todo + mail.
+  //
+  // V2 shape notes vs the old config:
+  //   - servers live under `mcp.servers` (v1 placed them directly under
+  //     `mcp`);
+  //   - there is no `enabled` field — omit a server to connect it, set
+  //     `disabled: true` to keep it configured but disconnected;
+  //   - the NINE hindsight bank entries of v1 are gone: one main bank,
+  //     chronoa read-only, no bank argument, no proxy routing.
+  // --------------------------------------------------------------------------
+  "mcp": {
+    "servers": {
+      // --- Hindsight memory: Kurisu's single main bank. -----------------------
+      "hindsight": {
+        "type": "remote",
+        // SITE VALUE — direct URL of the Hindsight service, main-bank path.
+        // Was http://127.0.0.1:8892/mcp/kurisu/ via the (now retired)
+        // filtering proxy. Replace host, port, and the bank path segment
+        // with the real values (hindsight serves /mcp/<bank>/; confirm the
+        // main bank's path).
+        "url": "http://192.0.2.20:8888/mcp/CHANGE_ME-main-bank/",
+        "headers": {
+          // Env substitution — the tenant key never lives in this file.
+          "Authorization": "Bearer {env:HINDSIGHT_TENANT_KEY}"
+        }
+      },
+
+      // --- Hindsight memory: Chronoa's bank, READ-ONLY for Kurisu. -----------
+      "hindsight-chronoa": {
+        "type": "remote",
+        // SITE VALUE — same Hindsight service, Chronoa's bank path.
+        // Read-only is enforced by the policy denies above (every write
+        // verb denied on this entry); recall/reflect/list/get/search
+        // remain available.
+        "url": "http://192.0.2.20:8888/mcp/CHANGE_ME-chronoa-bank/",
+        "headers": {
+          "Authorization": "Bearer {env:HINDSIGHT_TENANT_KEY}"
+        }
+      },
+
+      // --- Cluster access — WORKER tools (kurisu-labadmin's seat only;
+      //     the orchestrator denies both entries in its agent permissions). --
+      "kubernetes": {
+        "type": "local",
+        "command": ["npx", "-y", "kubernetes-mcp-server@latest"],
+        "environment": {
+          // SITE VALUE — kubeconfig for the orchestrator VM's cluster
+          // access. Absolute path (the live shape); adjust if the
+          // kubeconfig is elsewhere.
+          "KUBECONFIG": "/home/CHANGE_ME/.kube/config"
+        }
+      },
+
+      // NOTE: several npm packages are named `ssh-mcp` (different tools).
+      // VERIFY before landing: confirm this is the package the VM's harness
+      // installs and which hosts its SSH config.
+      "ssh-mcp": {
+        "type": "local",
+        "command": ["npx", "-y", "ssh-mcp"]
+      },
+
+      // --- The board (kurisu-todo MCP). --------------------------------------
+      "todo": {
+        "type": "remote",
+        // SITE VALUE — the todo board's MCP endpoint. Was a cluster-internal
+        // DNS name (kurisu-todo.<namespace>.svc.cluster.local:8001/mcp);
+        // replace host:port with the endpoint the orchestrator VM can reach.
+        "url": "http://192.0.2.31:8001/mcp",
+        "headers": {
+          // SITE VALUE / SECRET — the orchestrator JWT for the todo board.
+          // The v1 live config embedded a real token here; NEVER commit one.
+          // Preferred landing form: {env:TODO_ORCHESTRATOR_TOKEN}.
+          "X-Orchestrator-Token": "CHANGE_ME"
+        }
+      },
+
+      // --- Mail (kurisu-mail MCP). -------------------------------------------
+      "mail": {
+        "type": "remote",
+        // SITE VALUE — the mail MCP endpoint. Was a cluster-internal DNS
+        // name (kurisu-mail.<namespace>.svc.cluster.local:8002/mcp);
+        // replace host:port with the endpoint the orchestrator VM can reach.
+        "url": "http://192.0.2.32:8002/mcp"
+      }
+    }
+  },
+
+  // --------------------------------------------------------------------------
+  // Agents — defined natively as agent files, NOT here.
+  //
+  // The seat model (orchestrator + 7 kurisu-* specialists + validator) lives
+  // in agents/*.md: frontmatter carries description, mode, model pin, and
+  // per-seat permissions (v2 native shape); the body is the prompt. At
+  // landing those files go to the agent-file locations (~/.config/opencode/
+  // agents/ globally, or the project's .opencode/agents/) — this config
+  // needs no agents section, and `default_agent` above resolves against
+  // them by file-derived agent id.
+  //
+  // Node distribution (which provider each seat pins) is a per-seat
+  // frontmatter value; rebalancing across the pool is a config change
+  // (plan §4). Dispatch overrides the pin anyway: the grant's
+  // dispatch_model decides placement and model (board skill).
+  //
+  // The old per-agent hindsight trio denies are GONE — the top-level
+  // `policies` denies replace them for every agent.
+  // --------------------------------------------------------------------------
+
+  // --------------------------------------------------------------------------
+  // Plugins — V2 renamed `plugin` -> `plugins`.
+  "plugins": [
+    // SITE VALUE — the rightpane board-pane plugin (local plugin directory).
+    // Placeholder path; replace with the installed plugin location on the
+    // target site.
+    "/home/CHANGE_ME/projects/kurisu-todo-rightpane"
+  ]
+}
+

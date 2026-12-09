@@ -151,6 +151,65 @@ def session_facts(registry):
         conn.close()
 
 
+def probe_endpoints(orch):
+    """Endpoint readiness probe (2026-12-03, madchaz's order): ask
+    every llama endpoint what it is actually serving and report it to
+    the todo tool, which records it, syncs its live record when the
+    endpoint contradicts it, and gates dispatch on it. The tool's
+    grant + poke is the release signal - agents wait for the tool and
+    never poll endpoints themselves."""
+    import urllib.request
+    import urllib.error
+    # Endpoint map (site configuration). 2026-12-09: updated for the
+    # strata migration of 2026-12-07 (madchaz's direction) - the old
+    # llama VIP ports (10021/10023/10024) are decommissioned and the
+    # probes were answering "down" against dead URLs, which gated every
+    # dispatch at the endpoint gate. The strata LB services are the
+    # live endpoints; verify against the opencode.jsonc provider
+    # baseURLs before changing this map again.
+    endpoints = {"db01": "http://192.0.2.101:10027",
+                 "db03": "http://192.0.2.103:10026",
+                 "db04": "http://192.0.2.104:10025"}
+    for node, base in endpoints.items():
+        state, serving = "down", None
+        try:
+            with urllib.request.urlopen(base + "/health", timeout=6) as r:
+                code = r.status
+            if code == 200:
+                try:
+                    with urllib.request.urlopen(base + "/v1/models", timeout=6) as r:
+                        d = json.loads(r.read().decode())
+                    # two response shapes: llama.cpp {"models":[{"name"}]}
+                    # and strata/OpenAI-compatible {"data":[{"id": ...}]}
+                    if d.get("models"):
+                        name = d["models"][0]["name"]
+                    elif d.get("data"):
+                        name = d["data"][0]["id"]
+                    else:
+                        raise KeyError("no model list in /v1/models response")
+                    # the endpoint names the model by its full path;
+                    # the catalog names it by basename
+                    serving = name.rsplit("/", 1)[-1]
+                    serving = serving[:-5] if serving.endswith(".gguf") else serving
+                    state = "serving"
+                except Exception:
+                    state = "loading"  # health answers but the model list does not - still loading
+        except urllib.error.HTTPError as e:
+            state = "loading" if e.code == 503 else "down"
+        except Exception:
+            state = "down"
+        try:
+            r = orch.call("todo.report_endpoint_state", {"node": node, "state": state, "serving_model": serving})
+            if isinstance(r, dict) and r.get("synced"):
+                log(f"endpoint sync {node}: the endpoint serves {serving}; the live record now agrees (provider {r.get('recorded_provider')})")
+            elif isinstance(r, dict) and r.get("state") == "diverged":
+                log(f"endpoint DIVERGED {node}: the endpoint serves {serving}, which is not catalogued on this node; the record was left untouched")
+            elif not (isinstance(r, dict) and r.get("ok")):
+                log(f"report_endpoint_state {node}: {str(r)[:140]}")
+        except Exception as e:
+            log(f"report_endpoint_state {node} failed: {e}")
+
+
 def main():
     # serialize runs (timer + manual invocations must not double-release)
     import fcntl
@@ -160,6 +219,7 @@ def main():
     except OSError:
         return 0
     orch = Client(ORCH)
+    probe_endpoints(orch)
     grants = []
     for state in ("held", "bound"):
         part = orch.call("todo.list_grants", {"state": state})
@@ -215,7 +275,11 @@ def main():
             insert_guard_denial("slot_grant", g["id"], "slot_reconciler_provider_mismatch", "reconcile", "provider_mismatch", evidence)
             r = orch.call("todo.release_slot", {"grant_id": g["id"], "reason": "provider_mismatch"})
             log(f"released grant {g['id'][:8]} node={g['node']} wo={g['work_order_id'][:8]}: provider mismatch session_provider={f.get('provider_id')} -> {str(r)[:80]}")
+            poke_orchestrator(f"Provider mismatch: grant {g['id']} for work order {g['work_order_id']} was released - the session {sid} runs on {f.get('provider_id')} (node {f.get('node')}), not the grant's node {g['node']}. That work order is tainted and can never be validated; cancel it and re-dispatch with the grant's dispatch_model verbatim. (todo tool provider enforcement)")
             continue
+        if f is not None and f.get("node") and g.get("node") == f.get("node") and not f["finished"] and not g.get("provider_verified_at"):
+            r = orch.call("todo.report_provider_verified", {"grant_id": g["id"]})
+            log(f"provider-verified grant {g['id'][:8]} node={g['node']} wo={g['work_order_id'][:8]} session_provider={f.get('provider_id')} -> {str(r)[:80]}")
         if f is None:
             r = orch.call("todo.release_slot", {"grant_id": g["id"], "reason": "bound session not found in store (reconciler)"})
             log(f"released grant {g['id'][:8]} node={g['node']}: session {sid} absent from store -> {str(r)[:80]}")

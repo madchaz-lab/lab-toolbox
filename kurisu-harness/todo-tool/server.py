@@ -7,6 +7,7 @@ import time
 import functools
 import contextvars
 from typing import Optional, Dict, Any, List
+from datetime import datetime, timezone
 import psycopg
 from psycopg.rows import dict_row
 from fastmcp import FastMCP
@@ -126,6 +127,20 @@ MIGRATIONS = [
      [
         "ALTER TABLE todo_models ADD COLUMN IF NOT EXISTS opencode_model text",
         "UPDATE todo_models SET opencode_model = 'glimmer-30b' WHERE model_id IN ('glimmer-db01','glimmer-db03','glimmer-db04') AND opencode_model IS NULL",
+     ]),
+    ("endpoint-readiness-2026-12-03",
+     "Endpoint readiness (madchaz's order 2026-12-03, implemented by Muse the same night): the board must never be out of sync with the endpoints it dispatches to - an agent waits for the todo tool to poke it when the endpoint is ready, and never polls the endpoint or guesses a load. todo_node_live gains the probe record (serving_model = what the endpoint itself reports, endpoint_state = serving | loading | down | diverged, endpoint_checked_at), written by todo.report_endpoint_state from the slot reconciler's 60-second probe of every llama endpoint. report_endpoint_state also SYNCS the live record when the endpoint confirms it serves a different catalogued model than the record claims, so the record self-heals instead of diverging (the 2026-12-03 arm-2 rollback divergence, where the fleet was right and the board was wrong). request_slot, fulfill_slot_request, the get-back queue and next_ready's dispatch state refuse or hold dispatch to a node whose endpoint has not confirmed the recorded model; the gate reads FRESH probe data only - stale or absent data fails open, so a dead prober can never freeze the board. Switch steps are exempt: they are the procedure that changes the endpoint.",
+     [
+        "ALTER TABLE todo_node_live ADD COLUMN IF NOT EXISTS serving_model text",
+        "ALTER TABLE todo_node_live ADD COLUMN IF NOT EXISTS endpoint_state text",
+        "ALTER TABLE todo_node_live ADD COLUMN IF NOT EXISTS endpoint_checked_at timestamptz",
+     ]),
+    ("provider-enforcement-2026-12-04",
+     "Provider enforcement (madchaz's ruling 2026-12-04, implemented by Muse): the tool is supposed to enforce what model a task runs on - the orchestrator must not have the option of getting the dispatch model wrong. The 2026-12-04 security-audit incident: a db03 (Glimmer) grant was bound to a session spawned on glimmer-db01 (db01 serving Qwen3.8-27B); bind_slot never asked the session's provider, start_work_order only required a bound grant to exist at that instant (the closure order started inside the ~70s window before the reconciler's provider_mismatch release), and validate_done never consulted the grant history, so wrong-model work was validated done. Three layers: (1) bind_slot takes the spawned session's provider_id and refuses the bind when it is not the grant node's recorded provider; a matching assertion is stamped (provider_asserted_at / asserted_provider). (2) start_work_order requires the bound grant's provider to be confirmed - asserted at bind or verified by the reconciler against the session store (todo.report_provider_verified stamps provider_verified_at) - so the bind-to-release race can no longer admit a start. (3) A grant released for provider_mismatch permanently taints its work order: propose_done and validate_done refuse it; the only move is cancel and re-dispatch.",
+     [
+        "ALTER TABLE todo_slot_grants ADD COLUMN IF NOT EXISTS provider_verified_at timestamptz",
+        "ALTER TABLE todo_slot_grants ADD COLUMN IF NOT EXISTS provider_asserted_at timestamptz",
+        "ALTER TABLE todo_slot_grants ADD COLUMN IF NOT EXISTS asserted_provider text",
      ]),
 ]
 
@@ -1307,6 +1322,17 @@ def _step_owner_of(auth, step_id: str):
         raise PermissionError("step not owned by this agent")
     return token_agent
 
+def _provider_mismatch_taint(cur, work_order_id):
+    """A work order is provider-tainted when any of its grants was
+    released for provider_mismatch (2026-12-04, madchaz's ruling): the
+    dispatch ran on a provider other than the grant's, so the work was
+    performed by the wrong model and can never be validated as done.
+    The only move is cancel + re-dispatch on the grant's model."""
+    cur.execute("SELECT 1 FROM todo_slot_grants WHERE work_order_id=%s AND state='released' AND release_reason='provider_mismatch'",
+                (work_order_id,))
+    return cur.fetchone() is not None
+
+
 @mcp.tool(name="todo.start_work_order")
 @call_token
 def start_work_order(work_order_id: str, expected_revision: Optional[int] = None, token: Optional[str] = None):
@@ -1331,12 +1357,21 @@ def start_work_order(work_order_id: str, expected_revision: Optional[int] = None
     tenant_placed = isinstance(wo_step_meta.get("placement"), str) and wo_step_meta["placement"].startswith("tenant:")
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT 1 FROM todo_slot_grants WHERE work_order_id=%s AND state='bound'", (work_order_id,))
-            has_bound_grant = cur.fetchone() is not None
-    if not has_bound_grant and not tenant_placed:
+            cur.execute("SELECT * FROM todo_slot_grants WHERE work_order_id=%s AND state='bound'", (work_order_id,))
+            bound_grant = cur.fetchone()
+            tainted = _provider_mismatch_taint(cur, work_order_id)
+    if tainted:
+        _record_denial("work_order", work_order_id, "start_work_order", "start_work_order",
+                       "provider_mismatch_taint", {"work_order_id": work_order_id})
+        raise ValueError("this work order's dispatch was released for provider mismatch - its work ran on the wrong model and can never be validated; cancel it and re-dispatch on the grant's dispatch model")
+    if not bound_grant and not tenant_placed:
         _record_denial("work_order", work_order_id, "start_work_order", "start_work_order",
                        "start_without_bound_grant", {"work_order_id": work_order_id})
         raise ValueError("start requires a bound slot grant for this work order - dispatch first (request_slot, spawn, bind_slot); a start with no bound grant is a cap bypass")
+    if bound_grant and not tenant_placed and not bound_grant.get("provider_verified_at") and not bound_grant.get("provider_asserted_at"):
+        _record_denial("work_order", work_order_id, "start_work_order", "start_work_order",
+                       "start_provider_unconfirmed", {"work_order_id": work_order_id, "grant_id": str(bound_grant["id"])})
+        raise ValueError("start refused: the bound grant's session provider is not yet confirmed against the grant - bind with the session's provider (it must be the grant's dispatch provider) or wait for the reconciler's verification; a session spawned on another provider is released, never confirmed")
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT status FROM todo_steps WHERE id=%s", (step_id,))
@@ -1367,6 +1402,12 @@ def propose_done(work_order_id: str, comment: Optional[str] = None,
     _worker_bound_work_order(auth, work_order_id)
     check_status("work_order", work_order_id, "in_progress")
     check_revision("work_order", work_order_id, expected_revision)
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            if _provider_mismatch_taint(cur, work_order_id):
+                _record_denial("work_order", work_order_id, "propose_done", "propose_done",
+                               "provider_mismatch_taint", {"work_order_id": work_order_id})
+                raise ValueError("this work order's dispatch was released for provider mismatch - its work ran on the wrong model and can never be validated; cancel it and re-dispatch on the grant's dispatch model")
     missing = []
     if artifact_kind not in ARTIFACT_KINDS:
         missing.append("artifact_kind (one of code/document/config/service/data/none)")
@@ -2097,6 +2138,65 @@ def set_step_owner(step_id: str, agent: str, token: Optional[str] = None):
                    f"step owner set to {agent} by orchestrator (was: {previous}); owner repair")
     return {"ok": True, "previous": previous, "agent": agent}
 
+@mcp.tool(name="todo.set_step_requirement")
+@call_token
+def set_step_requirement(step_id: str, model_requirement: Optional[str] = None, placement: Optional[str] = None, token: Optional[str] = None):
+    """Set or clear a step's model_requirement (and optionally its
+    placement) after creation. Orchestrator only. Omitting an argument
+    leaves that field unchanged; an empty string clears the field, and
+    for model_requirement "any" clears it too. Values are validated
+    against the catalog with the same gate create_step uses
+    (validate_step_requirements). The change is recorded as a step
+    comment. Added 2026-12-03 (Muse, madchaz's order): the board's
+    requirement backfill had no verb and had to be written with raw
+    SQL in update_metadata's form; this is that missing verb."""
+    auth = get_auth()
+    if not auth or auth.get("cls") != "orchestrator":
+        raise PermissionError("orchestrator required")
+    step = get_entity("step", step_id)
+    if not step:
+        raise ValueError("step not found")
+    meta = step.get("metadata") or {}
+    if isinstance(meta, str):
+        meta = json.loads(meta)
+    prev_req = meta.get("model_requirement")
+    prev_placement = meta.get("placement")
+    new_req, new_placement = prev_req, prev_placement
+    probe = {"key": meta.get("key") or "step", "name": step.get("name") or "step"}
+    if model_requirement:
+        probe["model_requirement"] = model_requirement
+    if placement:
+        probe["placement"] = placement
+    if "model_requirement" in probe or "placement" in probe:
+        validate_step_requirements([probe])
+
+    def _clear(field):
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE todo_steps SET metadata = COALESCE(metadata, '{}'::jsonb) - %s, updated_at=now() WHERE id=%s",
+                            (field, step_id))
+
+    if model_requirement is not None:
+        if model_requirement.strip() in ("", "any"):
+            _clear("model_requirement")
+            new_req = None
+        else:
+            update_metadata("step", step_id, {"model_requirement": model_requirement})
+            new_req = model_requirement
+    if placement is not None:
+        if placement.strip() == "":
+            _clear("placement")
+            new_placement = None
+        else:
+            update_metadata("step", step_id, {"placement": placement})
+            new_placement = placement
+    if model_requirement is not None or placement is not None:
+        insert_comment("step", step_id, "orchestrator",
+                       f"step requirement set by orchestrator: model_requirement {prev_req!r} -> {new_req!r}; placement {prev_placement!r} -> {new_placement!r}")
+    return {"ok": True, "previous_model_requirement": prev_req, "model_requirement": new_req,
+            "previous_placement": prev_placement, "placement": new_placement}
+
+
 @mcp.tool(name="todo.propose_done_element")
 def propose_done_element(entity_type: str, entity_id: str, expected_revision: Optional[int] = None):
     """Propose a TASK or PROJECT done (orchestrator). Every child must be done
@@ -2139,6 +2239,17 @@ def validate_done(entity_type: str, entity_id: str, expected_revision: Optional[
     check_revision(entity_type, entity_id, expected_revision)
     guarded("validate_done", entity_type, entity_id, {})
     if entity_type == "work_order":
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                tainted = _provider_mismatch_taint(cur, entity_id)
+        if tainted:
+            with get_conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE todo_work_orders SET status='in_progress', revision=revision+1, updated_at=now() WHERE id=%s", (entity_id,))
+                    write_transition(conn, "work_order", entity_id, "done_proposed", "in_progress", "validator")
+                    cur.execute("INSERT INTO todo_comments (entity_type, entity_id, author, body) VALUES (%s,%s,%s,%s)",
+                                ("work_order", entity_id, "validator", "validation refused: this work order's dispatch was released for provider mismatch - the work ran on the wrong model and can never be validated; cancel it and re-dispatch on the grant's dispatch model"))
+            raise ValueError("validation refused: provider-mismatch taint - cancel the work order and re-dispatch on the grant's dispatch model")
         meta = entity.get("metadata") or {}
         if isinstance(meta, str):
             meta = json.loads(meta)
@@ -2176,6 +2287,20 @@ def validate_done(entity_type: str, entity_id: str, expected_revision: Optional[
             table = entity_table(entity_type)
             cur.execute(f"UPDATE {table} SET status='done', revision=revision+1, updated_at=now() WHERE id=%s", (entity_id,))
             write_transition(conn, entity_type, entity_id, "done_proposed", "done", "validator")
+            if entity_type == "work_order":
+                # 2026-12-03 (Muse, at madchaz's direction): a validated
+                # work order releases its slot grant in the same
+                # transaction. Grants are per-work-order; until now a
+                # done work order's grant stayed bound until the worker
+                # session's lifecycle ended, and the next dispatch
+                # queued behind finished work (the switch procedure's
+                # own next step took a 'mid-switch' get-back hold
+                # against its predecessor's lingering grant).
+                cur.execute(
+                    "UPDATE todo_slot_grants SET state='released', released_at=now(), "
+                    "release_reason='work order validated done' "
+                    "WHERE work_order_id=%s AND state IN ('held','bound')",
+                    (entity_id,))
     return {"ok": True, "next_ready": _next_ready()}
 
 # --- Slot grants (WS2, 2026-11-22) ---------------------------------------
@@ -2185,14 +2310,15 @@ def validate_done(entity_type: str, entity_id: str, expected_revision: Optional[
 # requested BEFORE a dispatch or a resume, bound to the child session
 # immediately after spawning, and released by the reconciler when the
 # session ends or goes quiet (or explicitly via release_slot).
-# The grant pool: db01/db03 only since 2026-11-30 (madchaz's tooling
-# update). db04 left the pool when it became a tenant node - the
-# orchestrator's own seat, Hindsight's judgment endpoint, and
-# Chronoa's home, Glimmer-pinned by tenancy. Tenant work is placed
-# with placement tenant:db04 and never holds a grant; the dispatch
-# cap is therefore two running workers.
-SLOT_NODES = ["db01", "db03"]
-SLOT_PROVIDERS = {"db01": "glimmer-db01", "db03": "glimmer-db03", "db04": "glimmer-db04"}
+# The grant pool: db01/db03/db04 since 2026-12-07 (madchaz's
+# direction - "you can use up to all 3"). db04 rejoined the pool after
+# the strata migration turned it into a qwen4 seat; it still doubles as
+# the orchestrator's seat and Hindsight's judgment endpoint, so its GPU
+# is shared with those roles. Tenant work is placed with placement
+# tenant:db04 and never holds a grant; the dispatch cap is therefore
+# three running workers.
+SLOT_NODES = ["db01", "db03", "db04"]
+SLOT_PROVIDERS = {"db01": "qwen4-db01", "db03": "qwen4-db03", "db04": "qwen4-db04"}
 HELD_TTL_SECONDS = 600
 
 def _expire_held(cur):
@@ -2204,7 +2330,7 @@ def _grant_row(r):
     out = dict(r)
     for k in ("id", "work_order_id"):
         out[k] = str(out[k])
-    for k in ("created_at", "expires_at", "bound_at", "released_at"):
+    for k in ("created_at", "expires_at", "bound_at", "released_at", "provider_verified_at", "provider_asserted_at"):
         if out.get(k) is not None:
             out[k] = out[k].isoformat()
     return out
@@ -2265,8 +2391,8 @@ def request_slot(work_order_id: str, mode: str = "dispatch", node: Optional[str]
     """Ask the tool for a dispatch slot (AGENTS.md 4.3: the tool grants
     the slot). Dispatch mode: the work order must be open, its step's
     dependencies done; returns the least-loaded free node in
-    db01/db03 order (the grant pool since 2026-11-30; db04 is a
-    tenant node and is never granted). The step's model_requirement and placement
+    SLOT_NODES order (the grant pool since 2026-12-07: db01/db03/db04).
+    The step's model_requirement and placement
     are read from the BOARD (step metadata), never from the caller: a
     grant is issued only on a node whose live model satisfies the
     requirement, and a tenant:<node> step is answered grant-free -
@@ -2287,7 +2413,7 @@ def request_slot(work_order_id: str, mode: str = "dispatch", node: Optional[str]
         if order["status"] != "in_progress":
             raise ValueError(f"resume requires an in_progress work order, got {order['status']}")
         if node not in SLOT_NODES:
-            raise ValueError("resume requires the session's own node (db01/db03 - the grant pool)")
+            raise ValueError("resume requires the session's own node (the grant pool)")
         if not session_id:
             raise ValueError("resume requires the paused session_id")
         registered = order.get("subagent_session_id")
@@ -2318,6 +2444,7 @@ def request_slot(work_order_id: str, mode: str = "dispatch", node: Optional[str]
         with get_conn() as conn:
             with conn.cursor() as cur:
                 live_rows = _live_catalog(cur)
+                is_switch = _is_switch_step(cur, str(order["step_id"]))
         live = live_rows.get(tnode)
         if not _requirement_matches(requirement, live):
             _record_denial("work_order", work_order_id, "request_slot", "request_slot",
@@ -2326,6 +2453,13 @@ def request_slot(work_order_id: str, mode: str = "dispatch", node: Optional[str]
                             "model_requirement": requirement,
                             "tenant_live": live})
             raise ValueError(f"tenant node {tnode} is serving {live.get('provider_id') if live else 'nothing'}, which does not satisfy this step's requirement {requirement or 'any'} - refusing to place the step on the wrong model")
+        if not is_switch and not _endpoint_ready(live):
+            _record_denial("work_order", work_order_id, "request_slot", "request_slot",
+                           "tenant_endpoint_not_ready",
+                           {"work_order_id": work_order_id, "placement": placement,
+                            "model_requirement": requirement,
+                            "tenant_live": live})
+            raise ValueError(_endpoint_block_reason(requirement, tnode, live))
         return {"placement": "tenant", "node": tnode, "grant_id": None, "grant": None,
                 "provider": live.get("provider_id"), "model": live.get("model"),
                 "dispatch_model": (live.get("provider_id") + "/" + live["opencode_model"]) if live.get("opencode_model") else None,
@@ -2399,7 +2533,18 @@ def request_slot(work_order_id: str, mode: str = "dispatch", node: Optional[str]
                                     "requested_provider": provider, "live": live_map})
                     raise ValueError(f"provider {provider} is not live on {candidates} (live: {live_map}) - refusing to grant a node serving a different model")
                 candidates = matching
-            for cand in candidates:
+            # endpoint gate (2026-12-03): never grant a node whose
+            # endpoint has not confirmed the recorded model - a grant
+            # onto a still-loading endpoint was the arm-2 rollback's
+            # ECONNREFUSED and "Loading model" deaths. Switch steps
+            # are exempt (they change the endpoint). `candidates`
+            # stays unfiltered for the get-back queue below, which
+            # records the endpoint blocker and waits for the poke.
+            grant_candidates = candidates
+            if not _is_switch_step(cur, str(order["step_id"])):
+                live_rows = _live_catalog(cur)
+                grant_candidates = [c for c in candidates if _endpoint_ready(live_rows.get(c))]
+            for cand in grant_candidates:
                 try:
                     with conn.transaction():
                         cur.execute(
@@ -2439,9 +2584,17 @@ def _stamp_wo_session(cur, work_order_id, session_id):
 
 
 @mcp.tool(name="todo.bind_slot")
-def bind_slot(grant_id: str, session_id: str):
+def bind_slot(grant_id: str, session_id: str, provider_id: Optional[str] = None):
     """Bind a held grant to the child session just spawned for it.
-    Idempotent for the same session; refuses a different one."""
+    Idempotent for the same session; refuses a different one.
+    Provider enforcement (2026-12-04, madchaz's ruling): when
+    provider_id is given it must be the grant node's recorded provider
+    - the provider the session was actually spawned on. A bind naming
+    any other provider is refused on the spot: the grant's dispatch
+    model is the only model its work may run on. A matching provider
+    is stamped as asserted; the reconciler additionally verifies the
+    session's provider from the session store (report_provider_verified)
+    and releases mismatches, which taints the work order."""
     auth = get_auth()
     if not auth or auth.get("cls") != "orchestrator":
         raise PermissionError("orchestrator required")
@@ -2452,6 +2605,15 @@ def bind_slot(grant_id: str, session_id: str):
             row = cur.fetchone()
             if not row:
                 raise ValueError("grant not found")
+            if provider_id:
+                expected_provider = _live_provider(cur, row["node"])
+                if provider_id != expected_provider:
+                    _record_denial("work_order", str(row["work_order_id"]), "bind_slot", "bind_slot",
+                                   "bind_slot_provider_mismatch",
+                                   {"grant_id": grant_id, "work_order_id": str(row["work_order_id"]),
+                                    "node": row["node"], "expected_provider": expected_provider,
+                                    "asserted_provider": provider_id})
+                    raise ValueError(f"bind refused: session provider {provider_id} is not the grant node's provider {expected_provider} (node {row['node']}) - spawn with the grant's dispatch_model, verbatim")
             # bind_slot guard for session mismatch
             cur.execute("SELECT subagent_session_id FROM todo_work_orders WHERE id=%s", (row["work_order_id"],))
             wo_row = cur.fetchone()
@@ -2481,15 +2643,49 @@ def bind_slot(grant_id: str, session_id: str):
                 insert_comment("work_order", str(row["work_order_id"]), "orchestrator",
                                f"bind supersede: registered session {registered_session} is finished (its grant was released: {last_rel['release_reason']}); binding new session {session_id} under grant {grant_id}")
             if row["state"] == "bound" and row["session_id"] == session_id:
+                if provider_id and not row.get("provider_asserted_at"):
+                    cur.execute("UPDATE todo_slot_grants SET provider_asserted_at=now(), asserted_provider=%s WHERE id=%s RETURNING *",
+                                (provider_id, grant_id))
+                    row = cur.fetchone()
                 _stamp_wo_session(cur, row["work_order_id"], session_id)
                 return {"ok": True, "grant": _grant_row(row), "idempotent": True}
             if row["state"] != "held":
                 raise ValueError(f"cannot bind a grant in state {row['state']}")
-            cur.execute("UPDATE todo_slot_grants SET state='bound', session_id=%s, bound_at=now(), expires_at=NULL WHERE id=%s RETURNING *",
-                        (session_id, grant_id))
+            if provider_id:
+                cur.execute("UPDATE todo_slot_grants SET state='bound', session_id=%s, bound_at=now(), expires_at=NULL, provider_asserted_at=now(), asserted_provider=%s WHERE id=%s RETURNING *",
+                            (session_id, provider_id, grant_id))
+            else:
+                cur.execute("UPDATE todo_slot_grants SET state='bound', session_id=%s, bound_at=now(), expires_at=NULL WHERE id=%s RETURNING *",
+                            (session_id, grant_id))
             bound = cur.fetchone()
             _stamp_wo_session(cur, bound["work_order_id"], session_id)
             return {"ok": True, "grant": _grant_row(bound)}
+
+@mcp.tool(name="todo.report_provider_verified")
+def report_provider_verified(grant_id: str):
+    """Stamp a bound grant as provider-verified (2026-12-04): the slot
+    reconciler calls this when the session store confirms the bound
+    session's provider maps to the grant's node. start_work_order
+    accepts a bound grant whose provider is asserted (at bind) or
+    verified (here); a session on the wrong provider is released for
+    provider_mismatch instead and never reaches this stamp."""
+    auth = get_auth()
+    if not auth or auth.get("cls") != "orchestrator":
+        raise PermissionError("orchestrator required")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE todo_slot_grants SET provider_verified_at=now() WHERE id=%s AND state='bound' AND provider_verified_at IS NULL RETURNING *",
+                        (grant_id,))
+            row = cur.fetchone()
+            if not row:
+                cur.execute("SELECT * FROM todo_slot_grants WHERE id=%s", (grant_id,))
+                row = cur.fetchone()
+                if not row:
+                    raise ValueError("grant not found")
+                if row["state"] != "bound" or not row.get("provider_verified_at"):
+                    raise ValueError(f"grant not bound (state {row['state']}) - nothing to verify")
+            return {"ok": True, "grant": _grant_row(row)}
+
 
 @mcp.tool(name="todo.release_slot")
 def release_slot(grant_id: str, reason: str):
@@ -2586,6 +2782,8 @@ def fulfill_slot_request(request_id: str):
             requirement = step_meta.get("model_requirement")
             live_rows = _live_catalog(cur)
             candidates = [n for n in SLOT_NODES if _requirement_matches(requirement, live_rows.get(n))]
+            if not _is_switch_step(cur, str(order["step_id"])):
+                candidates = [n for n in candidates if _endpoint_ready(live_rows.get(n))]
             for cand in candidates:
                 try:
                     with conn.transaction():
@@ -2720,12 +2918,57 @@ def validate_step_requirements(step_dag):
 
 def _live_catalog(cur):
     """node -> live catalog row (provider, model, kind, capabilities,
-    use) from todo_node_live joined to the catalog."""
+    use) from todo_node_live joined to the catalog. The endpoint probe
+    columns ride along (endpoint_checked_at as an ISO string, so the
+    row stays JSON-safe for denial evidence)."""
     cur.execute("""SELECT l.node, l.provider_id, l.model, m.kind,
-                          m.capabilities, m.use_note, m.opencode_model
+                          m.capabilities, m.use_note, m.opencode_model,
+                          l.serving_model, l.endpoint_state, l.endpoint_checked_at
                    FROM todo_node_live l
                    LEFT JOIN todo_models m ON m.model_id = l.provider_id""")
-    return {r["node"]: dict(r) for r in cur.fetchall()}
+    out = {}
+    for r in cur.fetchall():
+        row = dict(r)
+        ca = row.get("endpoint_checked_at")
+        if ca is not None and not isinstance(ca, str):
+            row["endpoint_checked_at"] = ca.isoformat()
+        out[row["node"]] = row
+    return out
+
+
+ENDPOINT_PROBE_FRESH_SECONDS = 180
+
+
+def _endpoint_ready(live):
+    """True when dispatch may rely on this node's endpoint: the
+    endpoint has confirmed, within the freshness window, that it
+    serves the recorded model. Absent or stale probe data FAILS OPEN
+    (returns True): a dead prober must never freeze the board."""
+    if not live:
+        return False
+    checked = live.get("endpoint_checked_at")
+    if checked is None:
+        return True
+    if isinstance(checked, str):
+        try:
+            checked = datetime.fromisoformat(checked)
+        except Exception:
+            return True
+    if checked.tzinfo is None:
+        checked = checked.replace(tzinfo=timezone.utc)
+    if (datetime.now(timezone.utc) - checked).total_seconds() > ENDPOINT_PROBE_FRESH_SECONDS:
+        return True
+    return (live.get("endpoint_state") == "serving"
+            and live.get("serving_model") is not None
+            and live.get("serving_model") == live.get("model"))
+
+
+def _endpoint_block_reason(req, node, live):
+    return (f"endpoint not ready on {node}: the record says "
+            f"{live.get('provider_id') if live else 'nothing'} / {live.get('model') if live else 'nothing'} "
+            f"but the endpoint has not confirmed it (endpoint_state={live.get('endpoint_state') if live else None}, "
+            f"serving={live.get('serving_model') if live else None}) - do not poll the endpoint yourself; "
+            f"the tool probes it and releases this work (with a poke) when the endpoint is ready")
 
 
 def _requirement_matches(req, live):
@@ -2774,13 +3017,21 @@ def _dispatch_state(step_meta, live_rows, busy_nodes):
     if isinstance(placement, str) and placement.startswith("tenant:"):
         tnode = placement.split(":", 1)[1].strip()
         live = live_rows.get(tnode)
-        if _requirement_matches(req, live):
-            return (True, None)
-        return (False, f"tenant node {tnode} is serving {live.get('provider_id') if live else 'nothing'}, which does not satisfy requirement {req or 'any'}")
+        if not _requirement_matches(req, live):
+            return (False, f"tenant node {tnode} is serving {live.get('provider_id') if live else 'nothing'}, which does not satisfy requirement {req or 'any'}")
+        if not step_meta.get("switch_step") and not _endpoint_ready(live):
+            return (False, _endpoint_block_reason(req, tnode, live))
+        return (True, None)
     satisfying = [n for n in SLOT_NODES if _requirement_matches(req, live_rows.get(n))]
     if not satisfying:
         return (False, f"no live model satisfies requirement {req or 'any'}")
-    free = [n for n in satisfying if n not in busy_nodes]
+    if step_meta.get("switch_step"):
+        ready = satisfying
+    else:
+        ready = [n for n in satisfying if _endpoint_ready(live_rows.get(n))]
+    if not ready:
+        return (False, _endpoint_block_reason(req, satisfying[0], live_rows.get(satisfying[0])))
+    free = [n for n in ready if n not in busy_nodes]
     if not free:
         return (False, f"nodes satisfying requirement {req or 'any'} are occupied ({', '.join(satisfying)})")
     return (True, None)
@@ -3049,6 +3300,12 @@ def _maybe_queue_slot_request(work_order_id, candidates, requirement):
                 cur.execute("SELECT * FROM todo_slot_grants WHERE node = %s AND state IN ('held','bound')", (node,))
                 g = cur.fetchone()
                 if not g:
+                    if not _endpoint_ready(live_rows.get(node)):
+                        # free of grants but its endpoint has not
+                        # confirmed the recorded model - a hold case:
+                        # the request waits for the probe + poke.
+                        blockers.append(("endpoint", switch_est))
+                        continue
                     return None  # a candidate is actually free - not a hold case
                 cur.execute("SELECT step_id FROM todo_work_orders WHERE id = %s", (str(g["work_order_id"]),))
                 _bw = cur.fetchone()
@@ -3071,7 +3328,9 @@ def _maybe_queue_slot_request(work_order_id, candidates, requirement):
                 # candidate frees first (see docstring).
             if not blockers:
                 return None  # no fill/switch blocker - today's behavior stands
-            blocker = "fill" if any(b == "fill" for b, _ in blockers) else "switch"
+            blocker = ("fill" if any(b == "fill" for b, _ in blockers)
+                       else "endpoint" if any(b == "endpoint" for b, _ in blockers)
+                       else "switch")
             expected = min(e for _, e in blockers)
             cur.execute("SELECT * FROM todo_slot_requests WHERE work_order_id = %s AND state = 'queued'", (work_order_id,))
             existing = cur.fetchone()
@@ -3087,11 +3346,13 @@ def _maybe_queue_slot_request(work_order_id, candidates, requirement):
                 except psycopg.errors.UniqueViolation:
                     cur.execute("SELECT * FROM todo_slot_requests WHERE work_order_id = %s AND state = 'queued'", (work_order_id,))
                     row = _slot_request_row(cur.fetchone())
+            _blocker_phrase = {"fill": "running L5 fill", "switch": "mid-switch",
+                               "endpoint": "waiting for its endpoint to confirm the recorded model"}.get(row["blocker"], "mid-switch")
             return {"slot": None, "held": True, "slot_request_id": row["id"],
                     "blocker": row["blocker"], "expected_minutes": row["expected_minutes"],
                     "model_requirement": requirement,
                     "reason": (f"grant held, grant expected within ~{row['expected_minutes']} minutes - "
-                               f"the node is {'running L5 fill' if row['blocker'] == 'fill' else 'mid-switch'}; "
+                               f"the node is {_blocker_phrase}; "
                                "do not retry and do not escalate: the slot will be granted and poked to you when the node is ready")}
 
 
@@ -3470,16 +3731,14 @@ def switch_model(node: str, provider_id: str, model: Optional[str] = None, notes
     endpoint serves the new model, then calls this; the record never
     claims a model the endpoint is not serving). From the moment this
     lands, request_slot answers with the new live provider and refuses
-    callers naming a different one. db04 is refused structurally: it
-    is a tenant node (orchestrator / Hindsight judgment / Chronoa),
-    never a switchable worker endpoint. A provider registered to a
+    callers naming a different one. db04 rejoined the grant pool on
+    2026-12-07 (madchaz's direction) and is switchable like any other
+    seat. A provider registered to a
     DIFFERENT node is refused - fix the catalog first
     (todo.add_model / todo.remove_model)."""
     auth = get_auth()
     if not auth or auth.get("cls") != "orchestrator":
         raise PermissionError("orchestrator required")
-    if node == "db04":
-        raise ValueError("db04 is a tenant node, not a switchable worker endpoint - its Glimmer is pinned by tenancy")
     if node not in SLOT_NODES:
         raise ValueError(f"node must be one of {SLOT_NODES}")
     if not provider_id or not provider_id.strip():
@@ -3519,18 +3778,87 @@ def live_models():
     """What is running where: the live provider and model per node,
     from todo_node_live. The dispatch-facing view of the registry -
     list_models shows every registered provider, this shows the ones
-    actually serving."""
+    actually serving. The endpoint probe columns ride along: what the
+    endpoint itself reports (serving_model), its probed state, and
+    when the probe last checked."""
     auth = get_auth()
     if not auth or auth.get("cls") not in ("orchestrator", "validator"):
         raise PermissionError("orchestrator or validator required")
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT node, provider_id, model, updated_at FROM todo_node_live ORDER BY node")
+            cur.execute("SELECT node, provider_id, model, updated_at, serving_model, endpoint_state, endpoint_checked_at FROM todo_node_live ORDER BY node")
             out = []
             for r in cur.fetchall():
                 row = dict(r)
-                if row.get("updated_at") is not None:
-                    row["updated_at"] = row["updated_at"].isoformat()
+                for k in ("updated_at", "endpoint_checked_at"):
+                    if row.get(k) is not None:
+                        row[k] = row[k].isoformat()
+                out.append(row)
+            return out
+
+
+@mcp.tool(name="todo.report_endpoint_state")
+def report_endpoint_state(node: str, state: str, serving_model: Optional[str] = None):
+    """Record one endpoint probe (orchestrator class; the slot
+    reconciler calls this every tick for every llama endpoint).
+    state: serving | loading | down | diverged. When the probe says
+    the endpoint is serving a model DIFFERENT from the live record,
+    the record SYNCS to reality in the same call if that model is
+    catalogued on this node (synced=true in the answer) - the board
+    self-heals instead of diverging from the fleet. If the serving
+    model is not catalogued here, the probe is recorded as diverged
+    and the record is left untouched for a human/agent decision."""
+    auth = get_auth()
+    if not auth or auth.get("cls") != "orchestrator":
+        raise PermissionError("orchestrator required")
+    if state not in ("serving", "loading", "down", "diverged"):
+        raise ValueError("state must be serving | loading | down | diverged")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT node, provider_id, model FROM todo_node_live WHERE node = %s", (node,))
+            live = cur.fetchone()
+            if not live:
+                raise ValueError(f"no live record for node {node}")
+            synced = False
+            eff_state = state
+            if state == "serving" and serving_model and serving_model != live["model"]:
+                cur.execute("SELECT model_id FROM todo_models WHERE node = %s AND model = %s AND kind = 'llm'",
+                            (node, serving_model))
+                m = cur.fetchone()
+                if m:
+                    cur.execute("UPDATE todo_node_live SET provider_id = %s, model = %s, updated_at = now() WHERE node = %s",
+                                (m["model_id"], serving_model, node))
+                    synced = True
+                else:
+                    eff_state = "diverged"
+            cur.execute("UPDATE todo_node_live SET serving_model = %s, endpoint_state = %s, endpoint_checked_at = now() WHERE node = %s",
+                        (serving_model, eff_state, node))
+            cur.execute("SELECT node, provider_id, model, serving_model, endpoint_state, endpoint_checked_at FROM todo_node_live WHERE node = %s", (node,))
+            row = dict(cur.fetchone())
+            if row.get("endpoint_checked_at") is not None:
+                row["endpoint_checked_at"] = row["endpoint_checked_at"].isoformat()
+            return {"ok": True, "node": node, "state": eff_state, "serving_model": serving_model,
+                    "recorded_provider": row["provider_id"], "recorded_model": row["model"],
+                    "synced": synced}
+
+
+@mcp.tool(name="todo.endpoint_state")
+def endpoint_state():
+    """Record vs reality, per node: the live record (provider, model)
+    beside the endpoint probe (serving_model, endpoint_state, when it
+    was last checked). Dispatch waits for the tool's poke when these
+    disagree - nobody polls an endpoint to decide readiness."""
+    auth = get_auth()
+    if not auth or auth.get("cls") not in ("orchestrator", "validator"):
+        raise PermissionError("orchestrator or validator required")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT node, provider_id, model, serving_model, endpoint_state, endpoint_checked_at FROM todo_node_live ORDER BY node")
+            out = []
+            for r in cur.fetchall():
+                row = dict(r)
+                if row.get("endpoint_checked_at") is not None:
+                    row["endpoint_checked_at"] = row["endpoint_checked_at"].isoformat()
                 out.append(row)
             return out
 
