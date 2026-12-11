@@ -5,6 +5,10 @@ mirrored harness surfaces. The live deployment runs from
 ~/projects/kurisu-todo on the orchestrator's VM; this directory is its
 published mirror. Entries before 2026-11-30 live in the git history.
 
+## 2026-12-10 - held grant TTL increased (10 min -> 60 min)
+- HELD_TTL_SECONDS raised from 600 to 3600. A held (unbound, pre-dispatch) grant now expires after 60 minutes instead of 10, giving the orchestrator a longer window to bind a granted/poked slot before it is reclaimed and re-queued. Bound grants remain no-TTL (expires_at cleared on bind); the reconciler's existing expires_at-based release logic is unchanged.
+- Board skill text updated to match the 60-minute TTL.
+
 ## 2026-12-09 (published-mirror sync) - server.py synced with the live ConfigMap
 
 - The published mirror lagged the live deployment. server.py now matches

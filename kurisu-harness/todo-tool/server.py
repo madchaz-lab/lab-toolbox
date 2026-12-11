@@ -2319,7 +2319,7 @@ def validate_done(entity_type: str, entity_id: str, expected_revision: Optional[
 # three running workers.
 SLOT_NODES = ["db01", "db03", "db04"]
 SLOT_PROVIDERS = {"db01": "qwen4-db01", "db03": "qwen4-db03", "db04": "qwen4-db04"}
-HELD_TTL_SECONDS = 600
+HELD_TTL_SECONDS = 3600  # 60 minutes
 
 def _expire_held(cur):
     cur.execute("UPDATE todo_slot_grants SET state='expired', released_at=now(), release_reason='held TTL expired unbound' WHERE state='held' AND expires_at IS NOT NULL AND expires_at < now()")
