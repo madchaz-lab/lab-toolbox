@@ -3,6 +3,31 @@
 Notable changes to the harness tree. Entries before 2026-12-02 live in the
 git history and in `todo-tool/CHANGELOG.md`.
 
+## 2026-12-19 — goal-on-pickup + self-set plugin
+
+- **Doctrine (goal on pickup):** `behaviors/AGENTS.md` (the loop §1),
+  `behaviors/skills/dispatch.md`, and `behaviors/agents/orchestrator.md` now
+  state that the orchestrator sets a `/goal` when it picks up a new
+  actionable todo item (work order to dispatch, or an L1 in-session item)
+  when no active goal covers it. The goal objective names the board item and
+  its OUTCOME/STORE; one goal per item-in-focus (no mid-item churn); it
+  completes on verified evidence or pauses/clears only at a breakpoint. The
+  heartbeat wake is clarified to set a goal for actionable work when none
+  covers it.
+- **Kurisu goal companion plugin** (`behaviors/plugins/kurisu-goal/`): a
+  small opencode plugin exposing `goal_set` / `goal_get` / `goal_clear` so
+  the orchestrator can self-set the goal mechanically. It persists the same
+  `opencode.goal` KV record the runtime and the heartbeat read
+  (`plugin:<utf16be("opencode.goal")>:session:<id>` in the opencode DB,
+  including `time_created`/`time_updated`). Rationale: opencode v2.6.4's
+  built-in `opencode.goal` RPC exposes `get`/`changed` only (no set/clear
+  endpoint), so the plugin is the supported self-set mechanism until/unless
+  the runtime RPC grows set/clear. `opencode.example.jsonc` and `INSTALL.md`
+  document installation.
+- **Doc hygiene in this pass:** removed a hard-coded lab mail address and a
+  hard-coded node list from the published AGENTS/dispatch skill text in favor
+  of the existing placeholders / "read the live list from the board" wording.
+
 ## 2026-12-09 — v2 cutover published
 
 The v2 harness went live on the agent VM (opencode v2) on 2026-12-09 and

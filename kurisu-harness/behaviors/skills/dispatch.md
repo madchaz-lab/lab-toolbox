@@ -28,6 +28,13 @@ loop; nothing here replaces it.
   way forward endangers the stack, or a fix cannot be persisted: surface it
   to madchaz by name (what is missing, what you checked, what would resolve
   it) and end the turn. That is a goal state, not a failure.
+- **Set the goal on pickup.** Before dispatching a `next_ready` work order, or
+  before taking an L1 orchestrator item in-session, make sure an active goal
+  covers that item. If none does, set `/goal` to: "Work <work-order/task id>
+  <name> until OUTCOME is store-confirmed (<STORE>) or a breakpoint is
+  surfaced; return <RETURN>." (For L1, name the request and its confirmation.)
+  One goal per item-in-focus; do not replace it mid-flight except breakpoint/
+  pause/clear. After verified closure, the next picked item gets its own goal.
 
 ## Worker goals
 
@@ -41,7 +48,7 @@ the halt propagates up through the orchestrator's goal.
 
 ## Slot grants (the cap is a value judgment)
 
-Pool nodes run one worker each: a node's card pair fits one full context
+Pool nodes run one worker each: a node's GPU capacity fits one full context
 window, and one full-size session is better value than two half-sized ones.
 The ledger enforces it; you never hand-check node load.
 
@@ -49,14 +56,16 @@ The ledger enforces it; you never hand-check node load.
    from the pool with its live provider and `dispatch_model`, or `null`.
 2. Spawn the worker on that node, naming its model from the grant answer —
    never compose provider + model strings yourself.
-3. `bind_slot(grant_id, session_id)` immediately (unbound grants expire).
+3. `bind_slot(grant_id, session_id, provider_id)` immediately — the provider
+   the session actually runs, which must equal the grant node's (unbound
+   grants expire).
 
 A `null` slot is an answer: the work waits on the board. A `null` with
 `held: true` is the get-back answer — a node is running fill work or a model
 switch, the tool queues your request, and the reconciler pokes you when the
 node frees. Cite the expected bound; do not re-request in a loop, do not
-escalate. Pool membership is configuration (today db01/db03/db04; after the
-hardware upgrade db01/db02/db03) — never treat the current node list as
+escalate. Pool membership is configuration — read the live list from the
+board, never from habit — and never treat the current node list as
 topology.
 
 ## Pause, resume, halt
@@ -83,8 +92,10 @@ worker that seems stuck is a stall question, never a clock.
 
 ## Heartbeat — backstop only
 
-A systemd timer wakes a session that has NO active goal: after a crash, a
-restart, a dead goal. On wake, check the board and the goal state; if a goal
-should exist, continue the work it names. A timer firing while a goal is
-actively driving is a mechanism anomaly, not an instruction. The heartbeat
-never drives the loop — goal auto-continuation does.
+A systemd timer on the VM (armed by the operator) wakes a session that has
+NO active goal: after a crash, a restart, a dead goal. On wake, check the
+board and the goal state; if actionable work exists and no active goal covers
+it, set a goal for that item and continue; if a goal should exist, continue
+the work it names. A timer firing while a goal is actively driving is a
+mechanism anomaly, not an instruction. The heartbeat never drives the loop —
+goal auto-continuation does.

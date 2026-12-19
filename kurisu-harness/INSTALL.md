@@ -100,14 +100,23 @@ Secret) and serves MCP on port 8002, cluster-internal only.
 3. **Skills**: convert the flat `behaviors/skills/*.md` templates to the
    native discovery shape `~/.config/opencode/skills/<name>/SKILL.md`
    (frontmatter `name:` must equal the directory name).
-4. **Config**: `behaviors/opencode.example.jsonc` →
+4. **Goal plugin (self-set)**: copy `behaviors/plugins/kurisu-goal/` to
+   `~/.config/opencode/plugins/kurisu-goal/` (or your plugin location) and
+   keep its path in the config `plugins` list. It exposes `goal_set` /
+   `goal_get` / `goal_clear` so the orchestrator can set its own `/goal` on
+   todo-item pickup; it persists the same `opencode.goal` KV record the
+   runtime and heartbeat read. This is the supported self-set mechanism on
+   opencode v2.6.4, whose built-in `opencode.goal` RPC exposes get/changed
+   only.
+5. **Config**: `behaviors/opencode.example.jsonc` →
    `~/.config/opencode/opencode.jsonc`, with every Site-configuration value
    substituted and secrets as `{env:…}` references. Verify: the MCP panel
    shows your servers; a policy-denied destructive call is refused
    mechanically; the compaction settings fit your context window.
-5. Launch opencode in a tmux session and set the orchestrator's goal in
-   session — authority is the user's in-session act. The `/goal` mechanism
-   (auto-continuation + evidence-gated completion) is the loop engine.
+6. Launch opencode in a tmux session. The orchestrator sets its own `/goal`
+   on item pickup (via the goal plugin) — authority remains the user's
+   in-session act. The `/goal` mechanism (auto-continuation + evidence-gated
+   completion) is the loop engine.
 
 ## 6. The backstop (optional)
 

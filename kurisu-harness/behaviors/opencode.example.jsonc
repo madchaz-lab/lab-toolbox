@@ -424,7 +424,15 @@
     // SITE VALUE — the rightpane board-pane plugin (local plugin directory).
     // Placeholder path; replace with the installed plugin location on the
     // target site.
-    "/home/CHANGE_ME/projects/kurisu-todo-rightpane"
+    "/home/CHANGE_ME/projects/kurisu-todo-rightpane",
+
+    // Kurisu goal companion plugin (ships in this tree): exposes goal_set /
+    // goal_get / goal_clear tools so the orchestrator can set its own /goal on
+    // todo-item pickup. Persists the same opencode.goal KV record the runtime
+    // and heartbeat read. (The built-in opencode.goal RPC is get+changed only
+    // in opencode v2.6.4; this plugin is the supported self-set mechanism.)
+    // Place the plugin dir on the target and point this at it.
+    "/home/CHANGE_ME/.config/opencode/plugins/kurisu-goal"
   ]
 }
 

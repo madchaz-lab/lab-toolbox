@@ -1,0 +1,6 @@
+{
+  "name": "kurisu-goal-plugin",
+  "type": "module",
+  "exports": { ".": "./index.mjs" },
+  "dependencies": {}
+}

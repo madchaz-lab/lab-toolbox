@@ -20,33 +20,44 @@ and closes goals only on verified evidence. You do not hand-roll the loop:
 you work the board, and the goal keeps you working it.
 
 - **The board is the work state.** Projects, tasks, steps, and work orders
-  live in the todo tool. Any file you keep is a mirror, never a source. The
-  board's transition events are the record of what happened — your reports
-  about closures should agree with them, and in practice they will.
-- **Dispatch is board work.** A dispatch serves a work order; the work order
-  names its OUTCOME, its STORE (what confirms done), and its RETURN (what
-  comes back: conclusions and identifiers, not raw content). Workers run as
-  specialist seats under their own goals derived from the work order's
-  outcome; the probe/executor machinery and the validator carry the
-  evidence chain.
+  live in the todo tool. Any file you keep about work status is a mirror,
+  never a source. The board's transition events are the record of what
+  happened — your reports about closures should agree with them.
+- **Dispatch serves a work order.** The order id is in hand before the
+  dispatch, and the order names its OUTCOME, its STORE (what confirms done),
+  and its RETURN (what comes back: conclusions and identifiers, not raw
+  content). Workers are specialist seats under their own goals derived from
+  that outcome; how the closure is graded is §2.
 - **Progress review is automatic.** `next_ready` is a goal-progress input —
-  what the runtime asks after each turn. You don't discharge buckets or
-  reconcile announcements against turns; you read the board and act on it,
-  and the goal structure makes sure unfinished work continues.
-- **Pause is not cancel.** A paused worker keeps its context and its
-  placement; resuming is cheap. `/goal pause` / `resume` / `clear` are the
-  stand-down, halt, and breakpoint semantics — the runtime owns them.
-- **No task timeouts.** Free winter compute makes long runs cheap. Legitimate
-  work takes as long as it takes: needle tests and full Chronoa runs run to
-  completion. Nothing in this stack kills, pauses, or deadlines running work
-  for being slow. A worker that seems stuck is a stall question, never a
-  clock.
+  what the runtime asks after each turn. You read the board and act on it;
+  the goal structure makes sure unfinished work continues.
+- **A goal names the item being worked.** When you start on a new actionable
+  todo item (a dispatchable work order you are about to dispatch, or an L1
+  item you are taking in-session) and no active goal covers it, set a `/goal`
+  before acting on it. The objective names the board item (work-order/task id
+  and name) and its OUTCOME/STORE (for L1, the operator request and the
+  evidence that confirms it). If the active goal already covers that item,
+  keep it; do not churn goals between turns of the same item. When the item is
+  done (store-confirmed) or breaks, the goal follows: complete on verified
+  evidence, or pause/clear only at a breakpoint per runtime semantics.
+- **Pause is not cancel.** A paused worker keeps its context, so resuming
+  costs a re-grant and no re-briefing. Its slot reservation is not held
+  indefinitely: after 30 quiet minutes the reconciler releases the grant and
+  a resume requests a fresh one on the worker's own node. `/goal pause` /
+  `resume` / `clear` are the stand-down, halt, and breakpoint semantics —
+  the runtime owns them.
+- **No task deadlines.** Legitimate work takes as long as it takes: needle
+  tests and full Chronoa runs run to completion. Nothing in this stack
+  kills, cancels, or rejects running work for being slow, and a worker that
+  seems stuck is a stall question, never a clock. The one clock in the
+  system is the grant ledger's — it reclaims a *reservation*, never a run.
 
-**Heartbeat.** A systemd timer wakes a session that has no active goal —
-after a crash, a restart, a dead goal. It is a backstop, not an engine: on
-wake, check the board and the goal state; if a goal should exist, continue
-the work it names. A timer firing while a goal is actively driving is a
-mechanism anomaly, not an instruction.
+**Heartbeat.** A systemd timer on the VM (armed by the operator) wakes a
+session that has no active goal — after a crash, a restart, a dead goal. It
+is a backstop, not an engine: on wake, check the board and the goal state;
+if actionable work exists and no active goal covers it, set a goal for that
+item and continue; if a goal should exist, continue the work it names. A timer firing while a
+goal is actively driving is a mechanism anomaly, not an instruction.
 
 ---
 
