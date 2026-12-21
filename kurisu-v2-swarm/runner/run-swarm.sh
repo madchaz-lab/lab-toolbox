@@ -11,11 +11,14 @@
 #   run-swarm.sh -w WORKERS -r REVIEWERS --seats "p1 p2 p3" --model MODEL_ID
 #                [--board NAME] [--project <git-repo>] <objective | @objective-file>
 #
-#   --seats   space-separated provider ids, exactly as they appear in your
-#             opencode.jsonc "providers" block. Seats are handed to sessions
-#             round-robin; with one seat every session shares it.
-#   --model   the model id each seat serves (or env SWARM_MODEL_ID). Must
-#             match what the provider's /v1/models reports.
+#   --seats   space-separated seats, each "provider" or "provider:model",
+#             exactly as they appear in your opencode.jsonc "providers" block.
+#             Seats are handed to sessions round-robin; with one seat every
+#             session shares it. A "provider:model" entry pins that seat's
+#             model id; bare provider entries use --model.
+#   --model   fallback model id for seats without ":model" (or env
+#             SWARM_MODEL_ID). Must match what the provider's /v1/models
+#             reports.
 #   --board   board room for this run (default: "default"). Rooms are
 #             independent streams in the shared board DB — use one per
 #             objective when several swarms share a machine.
@@ -70,9 +73,13 @@ done
 [[ -x "$OPENCODE" ]] || { echo "opencode not found at $OPENCODE" >&2; exit 1; }
 [[ ${#SEATS[@]} -ge 1 ]] || {
   echo "error: --seats is required (provider ids from opencode.jsonc)" >&2; exit 1; }
-[[ -n "$MODEL_ID" ]] || {
-  echo "error: --model is required (the model id your seats serve; check GET <baseURL>/models)" >&2
-  exit 1; }
+if [[ -z "$MODEL_ID" ]]; then
+  for entry in "${SEATS[@]}"; do
+    [[ "$entry" != *:* ]] && {
+      echo "error: --model is required (seat '$entry' has no ':model'; check GET <baseURL>/models)" >&2
+      exit 1; }
+  done
+fi
 [[ "$WORKERS" =~ ^[0-9]+$ && "$WORKERS" -ge 1 ]] || {
   echo "error: -w/--workers must be a positive integer" >&2; exit 1; }
 [[ "$REVIEWERS" =~ ^[0-9]+$ ]] || {
@@ -100,8 +107,8 @@ rollback_worktrees() {
   done
   git -C "$PROJECT" branch | grep "swarm/$RUN_ID" | xargs -r git -C "$PROJECT" branch -D >/dev/null 2>&1 || true
 }
-launch() {  # launch <role> <identity> <provider-id> <dir> <log>
-  local role="$1" identity="$2" provider="$3" dir="$4" log="$5"
+launch() {  # launch <role> <identity> <provider-id> <model-id> <dir> <log>
+  local role="$1" identity="$2" provider="$3" model="$4" dir="$5" log="$6"
   local prompt
   prompt="$(cat <<EOF
 You are ${identity} in a coding swarm. This is your board identity — use it
@@ -122,12 +129,24 @@ EOF
 )"
   ( cd "$dir" && SWARM_AGENT_ID="$identity" nohup "$OPENCODE" run \
       --agent "$role" \
-      --model "${provider}/${MODEL_ID}" \
+      --model "${provider}/${model}" \
       --title "swarm ${RUN_ID} ${identity}" \
       --auto \
       "$prompt" ) >"$log" 2>&1 &
   LAUNCHED_PIDS+=("$!")
   echo "  launched ${identity} (${provider}) pid=$! log=$log"
+}
+
+# Resolve a seat entry ("provider" or "provider:model") into PROVIDER/MODEL.
+resolve_seat() {  # resolve_seat <entry>
+  if [[ "$1" == *:* ]]; then
+    PROVIDER="${1%%:*}"; MODEL="${1#*:}"
+  else
+    PROVIDER="$1"; MODEL="$MODEL_ID"
+  fi
+  [[ -n "$PROVIDER" && -n "$MODEL" ]] || {
+    echo "error: bad seat entry '$1' (expected provider or provider:model)" >&2
+    exit 1; }
 }
 
 echo "run-id: $RUN_ID"
@@ -157,13 +176,13 @@ done
 echo "launching sessions:"
 i=0
 for ((n=1; n<=WORKERS; n++)); do
-  seat="${SEATS[$((i % ${#SEATS[@]}))]}"
-  launch "swarm-worker" "worker-$n" "$seat" "$RUN_DIR/worker-$n" "$RUN_DIR/worker-$n.log"
+  resolve_seat "${SEATS[$((i % ${#SEATS[@]}))]}"
+  launch "swarm-worker" "worker-$n" "$PROVIDER" "$MODEL" "$RUN_DIR/worker-$n" "$RUN_DIR/worker-$n.log"
   i=$((i+1))
 done
 for ((n=1; n<=REVIEWERS; n++)); do
-  seat="${SEATS[$(((WORKERS + n - 1) % ${#SEATS[@]}))]}"
-  launch "swarm-reviewer" "reviewer-$n" "$seat" "$RUN_DIR/reviewer-$n" "$RUN_DIR/reviewer-$n.log"
+  resolve_seat "${SEATS[$(((WORKERS + n - 1) % ${#SEATS[@]}))]}"
+  launch "swarm-reviewer" "reviewer-$n" "$PROVIDER" "$MODEL" "$RUN_DIR/reviewer-$n" "$RUN_DIR/reviewer-$n.log"
 done
 
 # Post-launch health check: sessions that die within 2s (bad seat/model,
