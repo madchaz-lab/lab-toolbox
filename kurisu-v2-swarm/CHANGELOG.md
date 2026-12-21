@@ -1,5 +1,19 @@
 # Changelog — kurisu-v2-swarm
 
+## 2026-12-21 (round 2) — second review pass
+
+- **Runner:** seats take `provider:model` form (per-seat model ids, so one
+  run can span different models — e.g. strata qwen4 + twil); `--model` is
+  now a fallback only. `usage()` range fixed after header growth.
+- **node-model-mcp:** `strata_set_member` now rolls back on *any* failure
+  (scale-to-0, target scale-up, LB repoint), not just not-Ready; the
+  `_wait_gpus_freed` kubectl call is guarded against transient failures;
+  `sd_server_set` scale failures return an error dict instead of raising.
+- **setup.sh:** `--swarm-home` is canonicalized to an absolute path (relative
+  values broke the generated config from other cwds).
+- **selftest.sh:** new fake-opencode argv test proving per-seat
+  `provider:model` lands in each session's `--model`.
+
 ## 2026-12-21 (later) — multi-room boards
 
 - **Board rooms:** every board tool (`board_post` / `board_read` /

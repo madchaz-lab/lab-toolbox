@@ -172,7 +172,31 @@ for a in swarm-worker swarm-reviewer; do
   else bad "agent not installed in ~/.config/opencode/agents/: $a"; fi
 done
 
-# --- 5. opencode loads the generated config (incl. board server) --------------
+# --- 6. fake-opencode argv test: per-seat provider:model lands in argv --------
+say "runner per-seat models"
+if command -v git >/dev/null 2>&1; then
+  _RT="$(mktemp -d /tmp/swarm-runner-test-XXXXXX)"
+  mkdir -p "$_RT/fakebin" "$_RT/proj"
+  (cd "$_RT/proj" && git init -q && git config user.email t@t && git config user.name t \
+    && echo hi > README.md && git add . && git commit -qm init)
+  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" >> "$FAKE_OUT"\n' > "$_RT/fakebin/opencode"
+  chmod +x "$_RT/fakebin/opencode"
+  FAKE_OUT="$_RT/argv.txt" OPENCODE="$_RT/fakebin/opencode" SWARM_HOME="$_RT/swarm" \
+    bash "$REPO_DIR/runner/run-swarm.sh" -w 2 -r 1 \
+      --seats "prov-a:model-a prov-b:model-b prov-b:model-b" \
+      --project "$_RT/proj" "test objective" >/dev/null 2>&1
+  sleep 3
+  if grep -qx "prov-b/model-b" "$_RT/argv.txt" 2>/dev/null && grep -qx "prov-a/model-a" "$_RT/argv.txt" 2>/dev/null; then
+    ok "runner pins provider:model per seat"
+  else
+    bad "runner argv does not show per-seat provider:model"
+  fi
+  rm -rf "$_RT"
+else
+  echo "  (git not found — skipped)"
+fi
+
+# --- 7. opencode loads the generated config (incl. board server) --------------
 # NOTE: `opencode mcp list` does NOT surface global-config servers in 2.6.x
 # (it printed "No MCP servers configured" even against a known-good config),
 # so verify config loading via `debug config` instead.

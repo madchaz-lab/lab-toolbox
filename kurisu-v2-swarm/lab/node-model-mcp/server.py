@@ -172,7 +172,11 @@ def _wait_gpus_freed(node: str, exclude: str | None, timeout_s: int = 300) -> bo
     (GPU handoff; the documented scale-to-0-first procedure)."""
     deadline = time.time() + timeout_s
     while time.time() < deadline:
-        pods = _kubectl(["get", "pods", "--field-selector", f"spec.nodeName={node}"]).get("items", [])
+        try:
+            pods = _kubectl(["get", "pods", "--field-selector", f"spec.nodeName={node}"]).get("items", [])
+        except RuntimeError:
+            time.sleep(10)  # transient kubectl failure: keep waiting
+            continue
         busy = [p["metadata"]["name"] for p in pods
                 if p["metadata"]["name"].startswith(MEMBER_PREFIX)
                 and not p["metadata"]["name"].startswith(exclude or "\0")
@@ -319,16 +323,24 @@ def strata_set_member(node: str, member: str, confirm: bool = False,
 
     # 1. Scale current members to 0 (scale-to-0-first: avoids the
     #    admission-error burst while GPUs are still held).
-    for m in current:
-        _kubectl(["scale", "deployment", m["name"], "--replicas=0"], json_out=False)
-        scaled_down.append(m["name"])
-        actions.append(f"scaled {m['name']} -> 0")
+    try:
+        for m in current:
+            _kubectl(["scale", "deployment", m["name"], "--replicas=0"], json_out=False)
+            scaled_down.append(m["name"])
+            actions.append(f"scaled {m['name']} -> 0")
+    except RuntimeError as exc:
+        return {"error": f"failed scaling down current member: {exc}",
+                "actions": actions + _rollback()}
     if current and not _wait_gpus_freed(node, exclude=target["name"], timeout_s=min(300, timeout_s)):
         return {"error": "timed out waiting for GPUs to free",
                 "actions": actions + _rollback()}
 
     # 2. Scale target to 1 and wait Ready (model load can take minutes).
-    _kubectl(["scale", "deployment", target["name"], "--replicas=1"], json_out=False)
+    try:
+        _kubectl(["scale", "deployment", target["name"], "--replicas=1"], json_out=False)
+    except RuntimeError as exc:
+        return {"error": f"failed scaling target up: {exc}",
+                "actions": actions + _rollback()}
     actions.append(f"scaled {target['name']} -> 1")
     ready = _wait_deploy_ready(target["name"], timeout_s=timeout_s)
     actions.append(f"target ready: {ready}")
@@ -376,8 +388,12 @@ def sd_server_set(enabled: bool, confirm: bool = False, dry_run: bool = False) -
         return {"error": "refusing to change cluster state without confirm=True"}
     if dry_run:
         return {"dry_run": True, "deployment": SD_DEPLOY, "replicas": 1 if enabled else 0}
-    _kubectl(["scale", "deployment", SD_DEPLOY,
-              f"--replicas={1 if enabled else 0}"], json_out=False)
+    try:
+        _kubectl(["scale", "deployment", SD_DEPLOY,
+                  f"--replicas={1 if enabled else 0}"], json_out=False)
+    except RuntimeError as exc:
+        return {"error": f"failed scaling {SD_DEPLOY}: {exc}",
+                "deployment": SD_DEPLOY, "replicas": 1 if enabled else 0}
     ready = None
     if enabled:
         ready = _wait_deploy_ready(SD_DEPLOY, timeout_s=300)

@@ -69,6 +69,9 @@ if [[ "$REPO_DIR" != "$SWARM_HOME" ]]; then
   echo "      repo there (or pass --swarm-home $REPO_DIR)."
 fi
 mkdir -p "$SWARM_HOME/board"
+# Canonicalize: the generated config carries absolute paths, so a relative
+# --swarm-home would break board/plugin resolution from other cwds.
+SWARM_HOME="$(cd "$SWARM_HOME" && pwd)"
 VENV="$SWARM_HOME/venv"
 if [[ ! -x "$VENV/bin/python" ]]; then
   echo "creating venv at $VENV ..."

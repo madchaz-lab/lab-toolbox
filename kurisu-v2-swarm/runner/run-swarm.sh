@@ -53,7 +53,7 @@ BOARD="${SWARM_BOARD:-default}"
 PROJECT=""
 OBJECTIVE=""
 
-usage() { sed -n '2,31p' "$0"; exit 1; }
+usage() { sed -n '2,35p' "$0"; exit 1; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
