@@ -12,7 +12,8 @@ first instruction (for example "you are reviewer-1").
 
 ## Wake checklist (first turn)
 
-1. `board_read` (unread) — read the full board state.
+1. `board_read` (unread) in your board room (from your first instruction;
+   default `default`) — read the full board state.
 2. Build your review queue: every `result` message not yet reviewed, plus
    any `plan` messages that contradict the objective or duplicate work.
 

@@ -12,7 +12,12 @@ board_post   post a message (plan / progress / result / question / answer / revi
 board_read   read messages; unread=true returns only messages newer than this
              agent's last read (and marks them read; peek=true does not)
 board_wait   block until a new message arrives (polls the board) or timeout
-board_status per-agent unread/message counts + board totals
+board_status per-agent unread counts and totals for one room
+
+All tools take a `board` parameter (default: "default") selecting the
+room. Rooms are independent: each has its own message stream and per-agent
+read cursors, so two objectives can share one DB file without seeing each
+other's traffic.
 
 Environment
 -----------
@@ -27,6 +32,9 @@ Design notes
   means "to everyone". board_read does NOT filter by mention by default —
   agents see everything (SmolSwarm agents post to the whole board); the
   discipline prompts tell them to prioritize messages addressed to them.
+- Rooms: the `board` column separates independent conversations sharing one
+  DB file. Read cursors are keyed by (agent, board), so rooms never leak
+  into each other's unread state.
 """
 from __future__ import annotations
 
@@ -42,7 +50,7 @@ from fastmcp import FastMCP
 DB_PATH = Path(os.environ.get("SWARM_BOARD_DB", str(Path.home() / "swarm" / "board.sqlite3")))
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
-BOARD = "default"  # v1: one board per DB file
+DEFAULT_BOARD = "default"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages (
@@ -98,20 +106,27 @@ def _row_to_dict(row: sqlite3.Row) -> dict:
     }
 
 
-def _fetch(conn: sqlite3.Connection, agent: str, *, since_id: int | None, unread: bool,
+def _clean_board(board: str | None) -> str | None:
+    """Normalize a board name; None means invalid (empty)."""
+    if not isinstance(board, str) or not board.strip():
+        return None
+    return board.strip()
+
+
+def _fetch(conn: sqlite3.Connection, agent: str, *, board: str, since_id: int | None, unread: bool,
            limit: int, peek: bool) -> tuple[list[dict], int]:
-    """Select messages for `agent`; returns (messages, effective_last_id)."""
+    """Select messages for `agent` in `board`; returns (messages, effective_last_id)."""
     where = "board = ?"
-    args: list = [BOARD]
+    args: list = [board]
     if unread:
         if peek:
             last_row = conn.execute(
-                "SELECT last_id FROM reads WHERE agent = ? AND board = ?", (agent, BOARD)
+                "SELECT last_id FROM reads WHERE agent = ? AND board = ?", (agent, board)
             ).fetchone()
             last = last_row["last_id"] if last_row else 0
         else:
             last_row = conn.execute(
-                "SELECT last_id FROM reads WHERE agent = ? AND board = ?", (agent, BOARD)
+                "SELECT last_id FROM reads WHERE agent = ? AND board = ?", (agent, board)
             ).fetchone()
             last = last_row["last_id"] if last_row else 0
         if since_id is not None:
@@ -131,7 +146,7 @@ def _fetch(conn: sqlite3.Connection, agent: str, *, since_id: int | None, unread
         conn.execute(
             "INSERT INTO reads (agent, board, last_id) VALUES (?, ?, ?) "
             "ON CONFLICT(agent, board) DO UPDATE SET last_id = excluded.last_id",
-            (agent, BOARD, new_last),
+            (agent, board, new_last),
         )
         last = new_last
     return messages, last
@@ -139,14 +154,19 @@ def _fetch(conn: sqlite3.Connection, agent: str, *, since_id: int | None, unread
 
 @mcp.tool()
 def board_post(agent: str, body: str, kind: str = "note",
-               mentions: list[str] | None = None, reply_to: int | None = None) -> dict:
+               mentions: list[str] | None = None, reply_to: int | None = None,
+               board: str = DEFAULT_BOARD) -> dict:
     """Post a message to the swarm board.
 
     kind: one of plan|progress|result|question|answer|review|note.
     mentions: agent ids this message is addressed to (empty = to everyone).
     reply_to: id of the message being replied to (optional).
+    board: room name (default "default"). Rooms are independent streams.
     Returns {"posted": <new message id>}.
     """
+    board = _clean_board(board)
+    if board is None:
+        return {"error": "board must be a non-empty string"}
     if kind not in KINDS:
         return {"error": f"unknown kind {kind!r}; expected one of {sorted(KINDS)}"}
     if not agent or not agent.strip():
@@ -155,36 +175,45 @@ def board_post(agent: str, body: str, kind: str = "note",
         cur = conn.execute(
             "INSERT INTO messages (board, agent, kind, body, mentions, reply_to, ts) "
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (BOARD, agent.strip(), kind, body, json.dumps(mentions or []), reply_to, time.time()),
+            (board, agent.strip(), kind, body, json.dumps(mentions or []), reply_to, time.time()),
         )
         return {"posted": cur.lastrowid}
 
 
 @mcp.tool()
 def board_read(agent: str, unread: bool = True, peek: bool = False,
-               limit: int = 100, since_id: int | None = None) -> dict:
-    """Read board messages for `agent`.
+               limit: int = 100, since_id: int | None = None,
+               board: str = DEFAULT_BOARD) -> dict:
+    """Read board messages for `agent` in `board` (default "default").
 
     unread=true (default) returns only messages newer than this agent's last
     read and marks them read. peek=true reads without marking.
     since_id returns only messages with id > since_id (ignores read state).
     Returns {"messages": [...], "count": n, "last_read_id": id}.
     """
+    board = _clean_board(board)
+    if board is None:
+        return {"error": "board must be a non-empty string"}
     limit = max(1, min(limit, 500))
     with closing(_connect()) as conn, conn:
-        messages, last = _fetch(conn, agent.strip(), since_id=since_id, unread=unread,
-                                limit=limit, peek=peek)
+        messages, last = _fetch(conn, agent.strip(), board=board, since_id=since_id,
+                                unread=unread, limit=limit, peek=peek)
     return {"messages": messages, "count": len(messages), "last_read_id": last}
 
 
 @mcp.tool()
-def board_wait(agent: str, timeout_s: int = 90, poll_s: float = 2.0) -> dict:
-    """Block until at least one new (unread) message arrives for `agent`,
-    or timeout_s elapses. Consumes the messages (marks them read), same as
-    board_read(unread=true). Use to wait for a teammate instead of polling.
+def board_wait(agent: str, timeout_s: int = 90, poll_s: float = 2.0,
+              board: str = DEFAULT_BOARD) -> dict:
+    """Block until at least one new (unread) message arrives for `agent` in
+    `board` (default "default"), or timeout_s elapses. Consumes the messages
+    (marks them read), same as board_read(unread=true). Use to wait for a
+    teammate instead of polling.
 
     Returns {"messages": [...], "count": n, "timed_out": bool}.
     """
+    board = _clean_board(board)
+    if board is None:
+        return {"error": "board must be a non-empty string"}
     timeout_s = max(1, min(timeout_s, 600))
     deadline = time.time() + timeout_s
     first = True
@@ -193,8 +222,8 @@ def board_wait(agent: str, timeout_s: int = 90, poll_s: float = 2.0) -> dict:
             # First iteration: consume any messages that arrived while the
             # agent was away. Later iterations: only those posted after that.
             since = None if first else None
-            messages, _ = _fetch(conn, agent.strip(), since_id=since, unread=True,
-                                 limit=500, peek=False)
+            messages, _ = _fetch(conn, agent.strip(), board=board, since_id=since,
+                                 unread=True, limit=500, peek=False)
         if messages:
             return {"messages": messages, "count": len(messages), "timed_out": False}
         if time.time() >= deadline:
@@ -204,20 +233,24 @@ def board_wait(agent: str, timeout_s: int = 90, poll_s: float = 2.0) -> dict:
 
 
 @mcp.tool()
-def board_status(agent: str | None = None) -> dict:
-    """Board overview: totals, per-agent message counts, per-agent unread
-    counts, and the latest message. Pass `agent` to include that agent's
-    unread count even if it has never read (defaults to 0)."""
+def board_status(agent: str | None = None, board: str = DEFAULT_BOARD) -> dict:
+    """Board overview for one room (`board`, default "default"): totals,
+    per-agent message counts, per-agent unread counts, and the latest
+    message. Pass `agent` to include that agent's unread count even if it
+    has never read (defaults to 0)."""
+    board = _clean_board(board)
+    if board is None:
+        return {"error": "board must be a non-empty string"}
     with closing(_connect()) as conn, conn:
-        total = conn.execute("SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS max_id FROM messages WHERE board = ?", (BOARD,)).fetchone()
+        total = conn.execute("SELECT COUNT(*) AS n, COALESCE(MAX(id),0) AS max_id FROM messages WHERE board = ?", (board,)).fetchone()
         per_agent = conn.execute(
             "SELECT agent, COUNT(*) AS n, MAX(id) AS max_id, MAX(ts) AS last_ts "
-            "FROM messages WHERE board = ? GROUP BY agent ORDER BY agent", (BOARD,)
+            "FROM messages WHERE board = ? GROUP BY agent ORDER BY agent", (board,)
         ).fetchall()
         reads = {r["agent"]: r["last_id"] for r in
-                 conn.execute("SELECT agent, last_id FROM reads WHERE board = ?", (BOARD,)).fetchall()}
+                 conn.execute("SELECT agent, last_id FROM reads WHERE board = ?", (board,)).fetchall()}
         last_msg = conn.execute(
-            "SELECT * FROM messages WHERE board = ? ORDER BY id DESC LIMIT 1", (BOARD,)
+            "SELECT * FROM messages WHERE board = ? ORDER BY id DESC LIMIT 1", (board,)
         ).fetchone()
     agents = []
     for r in per_agent:
@@ -233,7 +266,7 @@ def board_status(agent: str | None = None) -> dict:
     if agent and agent not in reads:
         extra_unread = {"agent": agent, "messages": 0, "unread": total["max_id"], "last_read_id": 0}
     return {
-        "board": BOARD,
+        "board": board,
         "db_path": str(DB_PATH),
         "total_messages": total["n"],
         "max_id": total["max_id"],

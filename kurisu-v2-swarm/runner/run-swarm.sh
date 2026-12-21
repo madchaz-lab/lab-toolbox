@@ -9,13 +9,16 @@
 #
 # Usage:
 #   run-swarm.sh -w WORKERS -r REVIEWERS --seats "p1 p2 p3" --model MODEL_ID
-#                [--project <git-repo>] <objective | @objective-file>
+#                [--board NAME] [--project <git-repo>] <objective | @objective-file>
 #
 #   --seats   space-separated provider ids, exactly as they appear in your
 #             opencode.jsonc "providers" block. Seats are handed to sessions
 #             round-robin; with one seat every session shares it.
 #   --model   the model id each seat serves (or env SWARM_MODEL_ID). Must
 #             match what the provider's /v1/models reports.
+#   --board   board room for this run (default: "default"). Rooms are
+#             independent streams in the shared board DB — use one per
+#             objective when several swarms share a machine.
 #   --project git repository the workers clone into worktrees (required —
 #             workers need isolated working directories).
 #
@@ -43,10 +46,11 @@ WORKERS=2
 REVIEWERS=1
 SEATS=()
 MODEL_ID="${SWARM_MODEL_ID:-}"
+BOARD="${SWARM_BOARD:-default}"
 PROJECT=""
 OBJECTIVE=""
 
-usage() { sed -n '2,32p' "$0"; exit 1; }
+usage() { sed -n '2,31p' "$0"; exit 1; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -54,6 +58,7 @@ while [[ $# -gt 0 ]]; do
     -r|--reviewers) REVIEWERS="$2"; shift 2 ;;
     --seats) IFS=' ' read -r -a SEATS <<< "$2"; shift 2 ;;
     --model) MODEL_ID="$2"; shift 2 ;;
+    --board) BOARD="$2"; shift 2 ;;
     --project) PROJECT="$2"; shift 2 ;;
     -h|--help) usage ;;
     @*) OBJECTIVE="$(cat "${1#@}")"; shift ;;
@@ -89,6 +94,7 @@ launch() {  # launch <role> <identity> <provider-id> <dir> <log>
   prompt="$(cat <<EOF
 You are ${identity} in a coding swarm. This is your board identity — use it
 verbatim in every board MCP call (board_post/board_read/board_wait/board_status).
+Your board room is "${BOARD}" — pass board="${BOARD}" in every board MCP call.
 
 Objective:
 ${OBJECTIVE}
@@ -113,6 +119,7 @@ EOF
 
 echo "run-id: $RUN_ID"
 echo "objective: $OBJECTIVE"
+echo "board: $BOARD"
 echo "project: $PROJECT"
 echo "worktrees:"
 

@@ -14,7 +14,8 @@ post under another agent's identity.
 
 ## Wake checklist (first turn)
 
-1. Call `board_read` with your agent id, `unread: true`. Read everything.
+1. Call `board_read` with your agent id, `unread: true`, and your board
+   room (from your first instruction; default `default`). Read everything.
 2. Identify your piece of the objective from the latest `plan`/`result`
    messages and your first instruction. If your task is unclear and a
    teammate is addressed nearby, post a `question` (kind=question) — do not

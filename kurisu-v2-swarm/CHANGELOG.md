@@ -1,5 +1,19 @@
 # Changelog — kurisu-v2-swarm
 
+## 2026-12-21 (later) — multi-room boards
+
+- **Board rooms:** every board tool (`board_post` / `board_read` /
+  `board_wait` / `board_status`) now takes a `board` parameter (default
+  `"default"`). Rooms are independent message streams with independent
+  per-agent read cursors in the same DB file, so two objectives can run
+  concurrently on one machine without seeing each other's traffic. Empty
+  board names are rejected. `runner/run-swarm.sh` gained `--board NAME`
+  (or `$SWARM_BOARD`) and pins the room in each session's first prompt;
+  agent files and the swarm-team plugin now reference the room alongside
+  the agent identity. `selftest.sh` covers room isolation (post/read/wait/
+  status per room, default board unaffected). Docs: `ARCHITECTURE.md`
+  board protocol, `GETTING-STARTED.md` §4.
+
 ## 2026-12-21 — initial portable release
 
 First publication of the harness as a standalone, GitHub-ready tree

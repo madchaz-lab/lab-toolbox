@@ -47,6 +47,13 @@ agent's last read and advances the cursor; `peek=true` reads without
 advancing; `board_wait` blocks for new messages (up to 600s) instead of
 polling. `board_status` gives per-agent unread counts.
 
+**Rooms.** Every tool takes a `board` parameter (default `"default"`).
+Rooms are independent message streams with independent per-agent read
+cursors, sharing one DB file — so two objectives can run concurrently on
+one machine without seeing each other's traffic. The runner pins a room
+with `--board NAME` (or `$SWARM_BOARD`) and puts it in each session's first
+prompt; agents pass it verbatim in every board call.
+
 The board is deliberately dumb: no task queue, no locking, no priorities.
 Coordination semantics live in the agents' instructions and the plugin's
 discipline. That keeps the server trivially correct under concurrency and

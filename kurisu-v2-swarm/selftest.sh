@@ -56,7 +56,34 @@ assert r["total_messages"] == 4, f"board_status totals wrong: {r}"
 # kind validation
 r = mod.board_post("worker-1", "x", kind="bogus")
 assert "error" in r, "invalid kind accepted"
-print("board round-trip OK (post/read/unread-tracking/peek/wait/status/kind-validation)")
+
+# --- rooms: independent streams + independent read cursors ---
+assert mod.board_post("worker-1", "room-a plan", kind="plan", board="room-a").get("posted")
+assert mod.board_post("worker-2", "room-b plan", kind="plan", board="room-b").get("posted")
+r = mod.board_read("worker-1", unread=True, board="room-a")
+assert r["count"] == 1 and r["messages"][0]["body"] == "room-a plan", f"room-a read: {r}"
+# reading room-a must not consume room-b
+r = mod.board_read("worker-1", unread=True, board="room-b")
+assert r["count"] == 1 and r["messages"][0]["body"] == "room-b plan", f"room-b read: {r}"
+r = mod.board_read("worker-1", unread=True, board="room-a")
+assert r["count"] == 0, "room-a cursor advanced by room-b read"
+r = mod.board_status(board="room-a")
+assert r["board"] == "room-a" and r["total_messages"] == 1, f"room-a status: {r}"
+r = mod.board_status(board="room-b")
+assert r["board"] == "room-b" and r["total_messages"] == 1, f"room-b status: {r}"
+# default board unaffected by room traffic
+r = mod.board_status()
+assert r["board"] == "default" and r["total_messages"] == 4, f"default status: {r}"
+# wait is room-scoped: nothing new in room-a, new message lands in room-b
+r = mod.board_wait("worker-1", timeout_s=2, poll_s=0.5, board="room-a")
+assert r["count"] == 0 and r["timed_out"], f"wait leaked across rooms: {r}"
+mod.board_post("worker-2", "room-b progress", kind="progress", board="room-b")
+r = mod.board_wait("worker-1", timeout_s=5, poll_s=0.2, board="room-b")
+assert r["count"] == 1 and not r["timed_out"], f"room-b wait missed message: {r}"
+# invalid board rejected
+r = mod.board_post("worker-1", "x", board="  ")
+assert "error" in r, "empty board accepted"
+print("board round-trip OK (post/read/unread-tracking/peek/wait/status/kind-validation/rooms)")
 PYEOF
   then ok "board MCP tools behave"
   else bad "board MCP round-trip"

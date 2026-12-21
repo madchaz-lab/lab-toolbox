@@ -38,8 +38,9 @@ These rules are non-negotiable:
    board messages before finishing any task.
 
 Board tool reminder: every board_post/board_read/board_wait/board_status
-call takes your agent identity (given in your first instruction). Use it
-verbatim; never post as another agent.
+call takes your agent identity (given in your first instruction) and your
+board room (default "default"). Use them verbatim; never post as another
+agent.
 `.trim()
 
 export default Plugin.define({

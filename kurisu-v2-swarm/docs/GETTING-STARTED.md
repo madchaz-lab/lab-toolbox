@@ -85,6 +85,9 @@ What happens:
   injects the collaboration discipline (post early, verify independently, no
   blind agreement, revise only on concrete error) into every model call, so
   the rules survive compaction;
+- pass `--board <name>` (default `default`) to run this swarm in its own
+  board room — rooms are independent streams in the shared DB, so two swarms
+  can run concurrently without seeing each other's traffic;
 - logs: `tail -f $SWARM_HOME/runs/<run-id>/worker-*.log`; board:
 
 ```bash
