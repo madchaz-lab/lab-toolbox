@@ -1,0 +1,55 @@
+// ============================================================================
+// lab/providers.strata.jsonc — provider entries for a strata GPU fleet.
+//
+// Strata serves an OpenAI-compatible /v1 API. Two quirks to know:
+//   1. DNS-rebinding guard: it 403s requests whose Host header is a service
+//      DNS name. Only IP hosts / localhost pass. opencode connects by IP
+//      (baseURL below), so this is automatic — but manual probes need
+//      `-H "Host: localhost:8080"`.
+//   2. Reasoning: the engine injects its configured effort into every request
+//      unless told otherwise. Set chat_template_kwargs.enable_thinking=false
+//      in extra_body (or use the variants below) so structured-output
+//      budgets are not burned on reasoning.
+//
+// CHANGE_ME values are site-specific — validate them with your user before
+// use (see ../../INSTALL.md). Seats below are placeholders.
+// ============================================================================
+{
+  "seat1": {
+    "name": "Qwen4 seat (strata, node01)",
+    "package": "@opencode/ai/providers/openai-compatible",
+    "settings": {
+      "baseURL": "http://CHANGE_ME-NODE01-IP:CHANGE_ME_PORT/v1",
+      "headerTimeout": 2400000,
+      "timeout": 3600000
+    },
+    "models": {
+      "CHANGE_ME_MODEL_ID": {
+        "modelID": "CHANGE_ME_MODEL_ID",
+        "name": "CHANGE_ME — model served by this seat",
+        "capabilities": {
+          "tools": true,
+          "input": ["text", "image"],
+          "output": ["text"]
+        },
+        "compatibility": {
+          "reasoningField": "reasoning_content",
+          "maxTokensField": "max_tokens"
+        },
+        "limit": {
+          "context": 262144,
+          "output": 8192
+        },
+        "variants": [
+          { "id": "off",   "body": { "chat_template_kwargs": { "enable_thinking": false } } },
+          { "id": "low",   "body": { "chat_template_kwargs": { "reasoning_effort": "low" } } },
+          { "id": "high",  "body": { "chat_template_kwargs": { "reasoning_effort": "high" } } },
+          { "id": "xhigh", "body": { "chat_template_kwargs": { "reasoning_effort": "xhigh" } } }
+        ]
+      }
+    }
+  }
+  // Duplicate the seat block for each node (seat2, seat3, ...), changing only
+  // the provider id, name, and baseURL. Verify each seat serves what you
+  // claim:  curl -H "Host: localhost:8080" http://CHANGE_ME:PORT/v1/models
+}

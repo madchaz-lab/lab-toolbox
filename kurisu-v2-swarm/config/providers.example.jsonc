@@ -1,0 +1,39 @@
+// ============================================================================
+// providers.example.jsonc — shape of ONE seat/provider entry.
+//
+// setup.sh generates these from your answers; this file documents the shape
+// for manual edits. Works with any OpenAI-compatible /v1 endpoint (llama.cpp,
+// vLLM, strata, Ollama's /v1, ...). CHANGE_ME values are site-specific —
+// validate them with your user before use (see INSTALL.md).
+// ============================================================================
+{
+  "seat-example": {
+    "name": "CHANGE_ME — display name of this seat",
+    "package": "@opencode/ai/providers/openai-compatible",
+    "settings": {
+      // CHANGE_ME — the endpoint opencode talks to, with /v1 suffix.
+      "baseURL": "http://CHANGE_ME:CHANGE_ME/v1",
+      "headerTimeout": 2400000,
+      "timeout": 3600000
+    },
+    "models": {
+      "CHANGE_ME-model-id": {
+        "modelID": "CHANGE_ME-model-id",
+        "name": "CHANGE_ME — what this seat serves",
+        "capabilities": {
+          "tools": true,
+          "input": ["text"],
+          "output": ["text"]
+        },
+        "compatibility": {
+          "reasoningField": "reasoning_content",
+          "maxTokensField": "max_tokens"
+        },
+        "limit": {
+          "context": 262144,
+          "output": 8192
+        }
+      }
+    }
+  }
+}

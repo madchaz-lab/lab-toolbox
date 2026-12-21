@@ -1,0 +1,44 @@
+# Changelog — kurisu-v2-swarm
+
+## 2026-12-21 — initial portable release
+
+First publication of the harness as a standalone, GitHub-ready tree
+(sibling of `kurisu-harness/`). Extracted from the working build and
+sanitized to the publishing standard: no lab-specific information, no
+security information, site values as `CHANGE_ME` / documentation-range
+placeholders, validated at install time.
+
+- **Core (portable, cluster-free):** `board-mcp/` (shared message board —
+  SQLite WAL, per-agent read tracking, stateless-per-call design following
+  the kurisu-todo session-leak lesson), `agents/` (swarm-worker,
+  swarm-reviewer; wake checklist + SmolSwarm working discipline; site-
+  specific `model:` pins and operator names removed), `plugin/swarm-team/`
+  (OpenCode V2 `Plugin.define` context hook injecting the standing
+  discipline into every `swarm-*` model call), `runner/run-swarm.sh`
+  (per-session git worktrees, seats round-robin, headless `opencode run`;
+  generalized: `--seats`/`--model` parameters replace hard-coded seat
+  names, opencode binary discovered, no lab hostnames).
+- **Config strategy:** `config/base.opencode.jsonc` template with
+  `@@TOKEN@@` placeholders; `setup.sh` (new) collects seats interactively
+  (or `SWARM_SEATS` non-interactively), probes each endpoint, optionally
+  wires lab-layer extras, generates `~/.config/opencode/opencode.jsonc`
+  (backing up any existing config) and installs the agent files.
+  `config/providers.example.jsonc` documents the provider-entry shape.
+- **`selftest.sh` (new):** board MCP round-trip on a temp DB (post / unread
+  tracking / peek / wait / status / kind validation), generated-config
+  JSONC parse + unsubstituted-token check, runner syntax, agent presence,
+  opencode integration probe.
+- **`lab/` (optional layer, sanitized):** `node-model-mcp/` (kubectl-backed
+  GPU-node model control — every site value moved to env vars with generic
+  defaults; `example.env` template), `providers.strata.jsonc` (strata seat
+  template incl. the DNS-rebinding-guard and `enable_thinking` quirks),
+  `hindsight.snippet.jsonc` (remote memory MCP, key via
+  `{env:HINDSIGHT_TENANT_KEY}`), `vm/` (KubeVirt + cloud-init recipe with
+  the hard-won gotchas: top-level `ssh_pwauth`, `defer: true` write_files,
+  raw-PVC fs_setup/mount ordering; SSH keys as placeholders).
+- **Docs:** `README.md`, `INSTALL.md` (secrets-first + site-configuration
+  table), `docs/GETTING-STARTED.md` (single provider → full swarm),
+  `docs/ARCHITECTURE.md` (components, board protocol, seat model,
+  isolation, plugin-vs-agent-file split), `docs/LAB-DEPLOYMENT.md`
+  (reference recipe, placeholders only).
+- Licensed under the repository root BSD 2-Clause `LICENSE`.

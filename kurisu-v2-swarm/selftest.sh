@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# ============================================================================
+# selftest.sh — verify the kurisu-v2-swarm install without touching the model
+# seats: board MCP round-trip on a temp DB, generated-config sanity, runner
+# syntax, agent/plugin presence. Exits non-zero on any failure.
+# ============================================================================
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SWARM_HOME="${SWARM_HOME:-$REPO_DIR}"
+VENV="$SWARM_HOME/venv"
+FAIL=0
+
+ok()   { printf '  \033[32mPASS\033[0m %s\n' "$*"; }
+bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$*"; FAIL=1; }
+say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+
+# --- 1. board MCP round-trip (temp DB) ----------------------------------------
+say "board MCP round-trip"
+if [[ ! -x "$VENV/bin/python" ]]; then
+  bad "venv python missing at $VENV/bin/python (run setup.sh first)"
+else
+  TMPDB="$(mktemp -u /tmp/swarm-selftest-XXXXXX.sqlite3)"
+  if SWARM_BOARD_DB="$TMPDB" "$VENV/bin/python" - "$REPO_DIR/board-mcp/server.py" <<'PYEOF'
+import importlib.util, sys, tempfile, os
+spec = importlib.util.spec_from_file_location("board_server", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+# post → read → wait → status
+r = mod.board_post("worker-1", "plan: build it", kind="plan")
+assert r.get("posted"), f"board_post failed: {r}"
+mid = r["posted"]
+r = mod.board_post("worker-2", "question: which dir?", kind="question", mentions=["worker-1"], reply_to=mid)
+assert r.get("posted"), f"second board_post failed: {r}"
+r = mod.board_read("worker-1", unread=True)
+assert r["count"] == 2, f"expected 2 unread for worker-1, got {r['count']}"
+assert r["messages"][0]["agent"] == "worker-1"
+r = mod.board_read("worker-1", unread=True)
+assert r["count"] == 0, "read state did not advance (unread messages re-served)"
+# peek must not move the read cursor: post, peek twice, message still unread
+r = mod.board_post("worker-1", "note: ping", kind="note")
+mid3 = r["posted"]
+r = mod.board_read("worker-1", unread=True, peek=True)
+assert r["count"] == 1 and r["messages"][0]["id"] == mid3, f"peek returned wrong set: {r}"
+r = mod.board_read("worker-1", unread=True, peek=True)
+assert r["count"] == 1, "peek changed read state"
+# worker-2 has read nothing: the three messages above are its unread backlog
+r = mod.board_wait("worker-2", timeout_s=3, poll_s=0.5)
+assert r["count"] == 3 and not r["timed_out"], f"board_wait backlog wrong: {r}"
+r = mod.board_wait("worker-2", timeout_s=2, poll_s=0.5)
+assert r["count"] == 0 and r["timed_out"], f"board_wait with no new messages: {r}"
+mod.board_post("worker-1", "result: verified", kind="result")
+r = mod.board_status()
+assert r["total_messages"] == 4, f"board_status totals wrong: {r}"
+# kind validation
+r = mod.board_post("worker-1", "x", kind="bogus")
+assert "error" in r, "invalid kind accepted"
+print("board round-trip OK (post/read/unread-tracking/peek/wait/status/kind-validation)")
+PYEOF
+  then ok "board MCP tools behave"
+  else bad "board MCP round-trip"
+  fi
+  rm -f "$TMPDB" "$TMPDB"-wal "$TMPDB"-shm 2>/dev/null || true
+fi
+
+# --- 2. generated config sanity -------------------------------------------------
+say "generated config"
+CFG="$HOME/.config/opencode/opencode.jsonc"
+if [[ ! -f "$CFG" ]]; then
+  bad "$CFG missing (run setup.sh first)"
+elif grep -q '@@' "$CFG"; then
+  bad "$CFG contains unsubstituted @@TOKEN@@ placeholders"
+else
+  ok "config exists, no unsubstituted tokens"
+  # structural check: strip // comments (careful with URLs) and trailing commas, then parse
+  if "$VENV/bin/python" - "$CFG" <<'PYEOF'
+import json, re, sys
+src = open(sys.argv[1]).read()
+# remove // line comments that are not inside a quoted string (crude but
+# sufficient: URLs in this template always sit inside "..." on their line)
+out_lines = []
+for line in src.splitlines():
+    in_str = False
+    cut = None
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if c == '"':
+            in_str = not in_str
+        elif c == '/' and not in_str and i + 1 < len(line) and line[i+1] == '/':
+            cut = i
+            break
+        i += 1
+    out_lines.append(line if cut is None else line[:cut])
+stripped = "\n".join(out_lines)
+stripped = re.sub(r",(\s*[}\]])", r"\1", stripped)  # trailing commas
+json.loads(stripped)
+print("config parses as JSONC")
+PYEOF
+  then ok "config is structurally valid"
+  else bad "config failed JSONC parse"
+  fi
+fi
+
+# --- 3. runner syntax -------------------------------------------------------------
+say "runner + assets"
+if bash -n "$REPO_DIR/runner/run-swarm.sh" 2>/dev/null; then ok "run-swarm.sh syntax"
+else bad "run-swarm.sh syntax"; fi
+for f in agents/swarm-worker.md agents/swarm-reviewer.md \
+         plugin/swarm-team/index.ts plugin/swarm-team/package.json \
+         board-mcp/server.py; do
+  if [[ -s "$REPO_DIR/$f" ]]; then ok "present: $f"; else bad "missing: $f"; fi
+done
+if grep -q 'Plugin.define' "$REPO_DIR/plugin/swarm-team/index.ts"; then
+  ok "plugin uses the V2 Plugin.define API"
+else
+  bad "plugin does not reference Plugin.define"
+fi
+
+# --- 4. installed agents ----------------------------------------------------------
+for a in swarm-worker swarm-reviewer; do
+  if [[ -f "$HOME/.config/opencode/agents/$a.md" ]]; then ok "installed agent: $a"
+  else bad "agent not installed in ~/.config/opencode/agents/: $a"; fi
+done
+
+# --- 5. opencode sees the board (optional, needs opencode) --------------------------
+say "opencode integration"
+if [[ -x "$HOME/.opencode/bin/opencode" ]] || command -v opencode >/dev/null 2>&1; then
+  if timeout 60 opencode mcp list 2>&1 | grep -qi "board"; then
+    ok "opencode lists the board MCP server"
+  else
+    echo "  (opencode mcp list did not show 'board' — run it manually; this is a warning, not a failure)"
+  fi
+else
+  echo "  (opencode not on PATH — skipped; warning only)"
+fi
+
+echo
+if [[ "$FAIL" == 0 ]]; then
+  echo -e "\033[32mALL CHECKS PASSED\033[0m"
+else
+  echo -e "\033[31mFAILURES PRESENT — fix the above before running a swarm\033[0m"
+  exit 1
+fi

@@ -1,0 +1,22 @@
+// ============================================================================
+// lab/hindsight.snippet.jsonc — hindsight memory MCP entry.
+//
+// Hindsight is an optional memory layer (retain/recall/reflect over a bank).
+// Add this under "mcp": { "servers": { ... } } in your opencode.jsonc.
+//
+// The tenant key is NEVER written to the config or the repo: it is resolved
+// from the HINDSIGHT_TENANT_KEY environment variable at runtime ({env:...}).
+// Export it in your shell profile (mode 600 file) or inject it at provision
+// time; see ../../INSTALL.md.
+//
+// CHANGE_ME values are site-specific — validate with your user before use.
+// ============================================================================
+{
+  "hindsight": {
+    "type": "remote",
+    "url": "http://CHANGE_ME-HINDSIGHT-IP:8888/mcp/CHANGE_ME_BANK/",
+    "headers": {
+      "Authorization": "Bearer {env:HINDSIGHT_TENANT_KEY}"
+    }
+  }
+}

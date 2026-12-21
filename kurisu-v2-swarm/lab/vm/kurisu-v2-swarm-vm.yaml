@@ -1,0 +1,137 @@
+# ============================================================================
+# kurisu-v2-swarm-vm — KubeVirt guest running the kurisu-v2-swarm harness.
+#
+# Recipe for provisioning the harness VM on a KubeVirt cluster: fresh root
+# disk from a cloud image (CDI), a fresh persistent home PVC, cloud-init via
+# Secret (KubeVirt caps inline userData at 2048 bytes), and an SSH
+# LoadBalancer service. The VM starts BLANK: latest opencode + a minimal
+# scaffold; harness files and provider seats are filled in by setup.sh.
+#
+# CHANGE_ME values are site-specific — validate them with your user before
+# use (see ../../INSTALL.md). Placeholders follow the repo publishing
+# standard (192.0.2.x = documentation range).
+#
+# Apply with (control-plane IP is a placeholder):
+#   scp kurisu-v2-swarm-cloudinit.yaml kurisu-v2-swarm-vm.yaml \
+#       admin@CHANGE_ME-CONTROL-PLANE:/tmp/ && ssh admin@CHANGE_ME-CONTROL-PLANE \
+#       "sudo k3s kubectl apply -f /tmp/kurisu-v2-swarm-cloudinit.yaml \
+#        -f /tmp/kurisu-v2-swarm-vm.yaml"
+#
+# Resume any halted VM with:
+#   kubectl -n CHANGE_ME_NAMESPACE patch vm kurisu-v2-swarm-vm --type merge \
+#     -p '{"spec":{"runStrategy":"Always"}}'
+# ============================================================================
+---
+apiVersion: cdi.kubevirt.io/v1beta1
+kind: DataVolume
+metadata:
+  name: kurisu-v2-swarm-root-dv
+  namespace: CHANGE_ME_NAMESPACE
+spec:
+  source:
+    http:
+      url: https://cloud-images.ubuntu.com/releases/26.04/release/ubuntu-26.04-server-cloudimg-amd64.img
+  pvc:
+    accessModes:
+    - ReadWriteOnce
+    resources:
+      requests:
+        storage: 40Gi
+    storageClassName: CHANGE_ME_STORAGECLASS   # e.g. your Rook-Ceph block SC
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: kurisu-v2-swarm-home-pvc
+  namespace: CHANGE_ME_NAMESPACE
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 100Gi
+  storageClassName: CHANGE_ME_STORAGECLASS
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: kurisu-v2-swarm-vm
+  namespace: CHANGE_ME_NAMESPACE
+  labels:
+    app: kurisu-v2-swarm
+    kubevirt.io/domain: kurisu-v2-swarm-vm
+spec:
+  runStrategy: Always
+  template:
+    metadata:
+      labels:
+        app: kurisu-v2-swarm
+        kubevirt.io/domain: kurisu-v2-swarm-vm
+    spec:
+      architecture: amd64
+      domain:
+        cpu:
+          cores: 6
+          model: host-model
+        devices:
+          disks:
+          - disk:
+              bus: virtio
+            name: rootdisk
+          - disk:
+              bus: virtio
+            name: cloudinitdisk
+          - disk:
+              bus: virtio
+            name: homedisk
+          interfaces:
+          - masquerade: {}
+            name: default
+        features:
+          acpi:
+            enabled: true
+        machine:
+          type: q35
+        memory:
+          guest: 12Gi
+        resources:
+          limits:
+            cpu: "6"
+            memory: 12Gi
+          requests:
+            cpu: "6"
+            memory: 12Gi
+      networks:
+      - name: default
+        pod: {}
+      nodeSelector:
+        kubernetes.io/hostname: CHANGE_ME_NODE   # the node with spare capacity
+      terminationGracePeriodSeconds: 0
+      volumes:
+      - dataVolume:
+          name: kurisu-v2-swarm-root-dv
+        name: rootdisk
+      - cloudInitNoCloud:
+          secretRef:
+            name: kurisu-v2-swarm-cloudinit
+        name: cloudinitdisk
+      - name: homedisk
+        persistentVolumeClaim:
+          claimName: kurisu-v2-swarm-home-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kurisu-v2-swarm-vm-ssh
+  namespace: CHANGE_ME_NAMESPACE
+spec:
+  type: LoadBalancer
+  loadBalancerIP: 192.0.2.206        # CHANGE_ME — an address from your pool
+  selector:
+    app: kurisu-v2-swarm
+    kubevirt.io/domain: kurisu-v2-swarm-vm
+  ports:
+  - name: ssh
+    port: 22
+    targetPort: 22
+    protocol: TCP

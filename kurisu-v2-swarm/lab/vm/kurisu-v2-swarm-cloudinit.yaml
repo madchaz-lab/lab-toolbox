@@ -1,0 +1,95 @@
+# ============================================================================
+# kurisu-v2-swarm-cloudinit — cloud-init userData for kurisu-v2-swarm-vm, as
+# a Secret. KubeVirt rejects inline cloudInitNoCloud userData over 2048 bytes
+# ("Should use UserDataSecretRef for larger data"), so the userData lives
+# here and the VM references it via secretRef.
+#
+# CHANGE_ME values are site-specific — validate them with your user before
+# use (see ../../INSTALL.md). The SSH public keys below are placeholders:
+# put the operator's actual public keys in (public keys are not secrets, but
+# they are site values — never commit a real site's keys to a public repo).
+#
+# Gotchas baked in (hard-won; they apply to any cloud-init + KubeVirt build):
+# - ssh_pwauth is a TOP-LEVEL cloud-config module key, NOT a per-user key.
+#   Putting it under users: fails schema validation and the user is never
+#   created (which cascades into write_files/runcmd failures).
+# - write_files entries MUST carry `defer: true`: the early write_files module
+#   runs BEFORE users_groups, so owner: <user> fails with "Unknown user"
+#   without deferral (the write_files_deferred module runs after
+#   users/mounts).
+# - The home PVC (/dev/vdc) is attached raw: fs_setup + mounts below format
+#   it (ext4, whole disk) and mount it at /home/<user> BEFORE the users
+#   module runs, so the user's home lands on the persistent disk. Without
+#   this the home silently lives on the root disk.
+# - The home PVC mount is chowned in runcmd as well (belt and braces).
+# ============================================================================
+apiVersion: v1
+kind: Secret
+metadata:
+  name: kurisu-v2-swarm-cloudinit
+  namespace: CHANGE_ME_NAMESPACE
+type: Opaque
+stringData:
+  userData: |
+    #cloud-config
+    hostname: kurisu-v2-swarm-vm
+    manage_etc_hosts: true
+    ssh_pwauth: false
+    fs_setup:
+      - filesystem: ext4
+        device: /dev/vdc
+        label: swarm-home
+        overwrite: false
+    mounts:
+      - ["/dev/vdc", "/home/swarm"]
+    users:
+      - name: swarm
+        sudo: ALL=(ALL) NOPASSWD:ALL
+        shell: /bin/bash
+        lock_passwd: true
+        ssh_authorized_keys:
+          - ssh-ed25519 CHANGE_ME_OPERATOR_PUBLIC_KEY operator@site
+    package_update: true
+    packages:
+      - git
+      - python3
+      - python3-pip
+      - python3-venv
+      - build-essential
+      - ripgrep
+      - nodejs
+      - npm
+      - curl
+      - jq
+    write_files:
+      - path: /home/swarm/connection-info.txt
+        owner: swarm:swarm
+        defer: true
+        content: |
+          VM: kurisu-v2-swarm-vm
+          User: swarm
+          SSH: ssh swarm@192.0.2.206   (CHANGE_ME — your SSH LoadBalancer IP)
+          Harness: kurisu-v2-swarm — run setup.sh to fill in provider seats
+      - path: /home/swarm/.config/opencode/opencode.jsonc
+        owner: swarm:swarm
+        defer: true
+        content: |
+          {
+            "$schema": "https://opencode.ai/config.json"
+
+            // ----------------------------------------------------------------
+            // BLANK SCAFFOLD — providers are built by setup.sh (or manually,
+            // one entry per seat; see lab/providers.strata.jsonc for the
+            // strata shape and the Host-header / enable_thinking quirks).
+            // Verify a seat with:
+            //   curl -H "Host: localhost:8080" <baseURL>/models
+            // ----------------------------------------------------------------
+          }
+    runcmd:
+      - chown swarm:swarm /home/swarm
+      - sudo -u swarm -H bash -c 'curl -fsSL https://opencode.ai/install | bash'
+      - grep -q '.opencode/bin' /home/swarm/.bashrc || echo 'export PATH="$HOME/.opencode/bin:$PATH"' >> /home/swarm/.bashrc
+      - grep -q '.opencode/bin' /home/swarm/.profile || echo 'export PATH="$HOME/.opencode/bin:$PATH"' >> /home/swarm/.profile
+      - chown -R swarm:swarm /home/swarm/.local /home/swarm/.cache /home/swarm/.config /home/swarm/.bashrc /home/swarm/.profile 2>/dev/null || true
+      - curl -fsSL "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl" -o /usr/local/bin/kubectl
+      - chmod +x /usr/local/bin/kubectl

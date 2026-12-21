@@ -1,0 +1,8 @@
+# runtime artifacts created by setup.sh / run-swarm.sh inside the checkout —
+# never committed
+venv/
+board/
+runs/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
