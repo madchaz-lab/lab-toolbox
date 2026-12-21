@@ -20,7 +20,7 @@ say "board MCP round-trip"
 if [[ ! -x "$VENV/bin/python" ]]; then
   bad "venv python missing at $VENV/bin/python (run setup.sh first)"
 else
-  TMPDB="$(mktemp -u /tmp/swarm-selftest-XXXXXX.sqlite3)"
+  TMPDB="$(mktemp /tmp/swarm-selftest-XXXXXX.sqlite3)"
   if SWARM_BOARD_DB="$TMPDB" "$VENV/bin/python" - "$REPO_DIR/board-mcp/server.py" <<'PYEOF'
 import importlib.util, sys, tempfile, os
 spec = importlib.util.spec_from_file_location("board_server", sys.argv[1])
@@ -53,9 +53,17 @@ assert r["count"] == 0 and r["timed_out"], f"board_wait with no new messages: {r
 mod.board_post("worker-1", "result: verified", kind="result")
 r = mod.board_status()
 assert r["total_messages"] == 4, f"board_status totals wrong: {r}"
+# unread=False / since_id paths (regression: _fetch used to crash here)
+r = mod.board_read("worker-1", unread=False)
+assert r["count"] == 4, f"unread=False should return all 4 default-board messages, got {r['count']}"
+r = mod.board_read("worker-1", unread=False, since_id=mid3)
+assert r["count"] == 1 and r["messages"][0]["kind"] == "result", f"since_id read wrong: {r}"
 # kind validation
 r = mod.board_post("worker-1", "x", kind="bogus")
 assert "error" in r, "invalid kind accepted"
+# empty body rejected
+r = mod.board_post("worker-1", "   ")
+assert "error" in r, "empty body accepted"
 
 # --- rooms: independent streams + independent read cursors ---
 assert mod.board_post("worker-1", "room-a plan", kind="plan", board="room-a").get("posted")
@@ -83,7 +91,20 @@ assert r["count"] == 1 and not r["timed_out"], f"room-b wait missed message: {r}
 # invalid board rejected
 r = mod.board_post("worker-1", "x", board="  ")
 assert "error" in r, "empty board accepted"
-print("board round-trip OK (post/read/unread-tracking/peek/wait/status/kind-validation/rooms)")
+
+# --- unread counts are message counts, not id differences ---
+# Interleave rooms so ids have gaps within a room: room-a gets ids 1,4
+# (room-b takes 2,3 in between); after reading id 1, unread must be 1.
+mod.board_post("w2", "a1", board="room-c")
+mod.board_post("w2", "b1", board="room-d")
+mod.board_post("w2", "b2", board="room-d")
+mod.board_read("w2", unread=True, board="room-c")
+mod.board_post("w2", "a2", board="room-c")
+st = mod.board_status(board="room-c")
+assert st["agents"][0]["unread"] == 1, f"unread overcounted (id-difference bug): {st['agents']}"
+st = mod.board_status(agent="fresh-agent", board="room-c")
+assert st["agent_not_yet_reading"]["unread"] == 2, f"fresh-agent unread wrong: {st['agent_not_yet_reading']}"
+print("board round-trip OK (post/read/unread-tracking/peek/wait/status/kind-validation/rooms/unread-counts)")
 PYEOF
   then ok "board MCP tools behave"
   else bad "board MCP round-trip"
@@ -151,13 +172,16 @@ for a in swarm-worker swarm-reviewer; do
   else bad "agent not installed in ~/.config/opencode/agents/: $a"; fi
 done
 
-# --- 5. opencode sees the board (optional, needs opencode) --------------------------
+# --- 5. opencode loads the generated config (incl. board server) --------------
+# NOTE: `opencode mcp list` does NOT surface global-config servers in 2.6.x
+# (it printed "No MCP servers configured" even against a known-good config),
+# so verify config loading via `debug config` instead.
 say "opencode integration"
 if [[ -x "$HOME/.opencode/bin/opencode" ]] || command -v opencode >/dev/null 2>&1; then
-  if timeout 60 opencode mcp list 2>&1 | grep -qi "board"; then
-    ok "opencode lists the board MCP server"
+  if timeout 60 opencode --standalone debug config 2>/dev/null | grep -q '"board"'; then
+    ok "opencode loads the config and sees the board server"
   else
-    echo "  (opencode mcp list did not show 'board' — run it manually; this is a warning, not a failure)"
+    echo "  (opencode --standalone debug config did not show the board server — run it manually; warning only)"
   fi
 else
   echo "  (opencode not on PATH — skipped; warning only)"

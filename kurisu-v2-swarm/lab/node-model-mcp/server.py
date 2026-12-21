@@ -271,9 +271,12 @@ def strata_set_member(node: str, member: str, confirm: bool = False,
     if node not in STRATA_NODES:
         return {"error": f"node {node!r} not switchable (not in SWARM_STRATA_NODES)",
                 "node": node, "known": list(STRATA_NODES)}
-    if not confirm:
+    # dry_run is a read-only preview: it must not change cluster state, so
+    # it does not need confirm. Real switches do.
+    if not confirm and not dry_run:
         return {"error": "refusing to change cluster state without confirm=True",
                 "would_change": {"node": node, "member": member, "dry_run": dry_run}}
+    timeout_s = max(1, min(timeout_s, 3600))
 
     members = _strata_members(node)
     if not members:
@@ -302,13 +305,27 @@ def strata_set_member(node: str, member: str, confirm: bool = False,
                 "repoint_lb": _lb_for_node(node)}
 
     t0 = time.time()
+    scaled_down: list[str] = []
+    def _rollback() -> list[str]:
+        """Restore previously-active members after a failed switch."""
+        rolled: list[str] = []
+        for name in scaled_down:
+            try:
+                _kubectl(["scale", "deployment", name, "--replicas=1"], json_out=False)
+                rolled.append(f"rollback: scaled {name} -> 1")
+            except RuntimeError as exc:
+                rolled.append(f"rollback FAILED for {name}: {exc}")
+        return rolled
+
     # 1. Scale current members to 0 (scale-to-0-first: avoids the
     #    admission-error burst while GPUs are still held).
     for m in current:
         _kubectl(["scale", "deployment", m["name"], "--replicas=0"], json_out=False)
+        scaled_down.append(m["name"])
         actions.append(f"scaled {m['name']} -> 0")
     if current and not _wait_gpus_freed(node, exclude=target["name"], timeout_s=min(300, timeout_s)):
-        return {"error": "timed out waiting for GPUs to free", "actions": actions}
+        return {"error": "timed out waiting for GPUs to free",
+                "actions": actions + _rollback()}
 
     # 2. Scale target to 1 and wait Ready (model load can take minutes).
     _kubectl(["scale", "deployment", target["name"], "--replicas=1"], json_out=False)
@@ -317,14 +334,18 @@ def strata_set_member(node: str, member: str, confirm: bool = False,
     actions.append(f"target ready: {ready}")
     if not ready:
         return {"error": f"target {target['name']} not Ready within {timeout_s}s",
-                "actions": actions}
+                "actions": actions + _rollback()}
 
     # 3. Repoint the LB selector to the target's app label.
     lb = _lb_for_node(node)
     if lb and target.get("app_label"):
-        patch = {"spec": {"selector": {"app": target["app_label"]}}}
-        _kubectl(["patch", "service", lb["service"], "--type", "merge",
-                  "-p", json.dumps(patch)], json_out=False)
+        patch = {"spec": {"selector": {"app": target["app_label"] }}}
+        try:
+            _kubectl(["patch", "service", lb["service"], "--type", "merge",
+                      "-p", json.dumps(patch)], json_out=False)
+        except RuntimeError as exc:
+            return {"error": f"LB repoint failed: {exc}",
+                    "actions": actions + _rollback()}
         actions.append(f"repointed {lb['service']} selector -> app={target['app_label']}")
 
     # 4. Verify through the LB.
@@ -360,6 +381,9 @@ def sd_server_set(enabled: bool, confirm: bool = False, dry_run: bool = False) -
     ready = None
     if enabled:
         ready = _wait_deploy_ready(SD_DEPLOY, timeout_s=300)
+        if not ready:
+            return {"error": f"{SD_DEPLOY} not Ready within 300s after scale-up",
+                    "deployment": SD_DEPLOY, "replicas": 1, "ready": False}
     return {"deployment": SD_DEPLOY, "replicas": 1 if enabled else 0, "ready": ready,
             "note": "endpoint is the node IP:port, not a Service DNS name"
             if enabled else "image generation offline"}

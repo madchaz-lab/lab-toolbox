@@ -118,19 +118,14 @@ def _fetch(conn: sqlite3.Connection, agent: str, *, board: str, since_id: int | 
     """Select messages for `agent` in `board`; returns (messages, effective_last_id)."""
     where = "board = ?"
     args: list = [board]
+    # Cursor this call starts from (unread mode) / since_id (since mode).
+    last = since_id or 0
     if unread:
-        if peek:
-            last_row = conn.execute(
-                "SELECT last_id FROM reads WHERE agent = ? AND board = ?", (agent, board)
-            ).fetchone()
-            last = last_row["last_id"] if last_row else 0
-        else:
-            last_row = conn.execute(
-                "SELECT last_id FROM reads WHERE agent = ? AND board = ?", (agent, board)
-            ).fetchone()
-            last = last_row["last_id"] if last_row else 0
-        if since_id is not None:
-            last = max(last, since_id)
+        last_row = conn.execute(
+            "SELECT last_id FROM reads WHERE agent = ? AND board = ?", (agent, board)
+        ).fetchone()
+        if last_row:
+            last = max(last, last_row["last_id"])
         where += " AND id > ?"
         args.append(last)
     elif since_id is not None:
@@ -145,7 +140,8 @@ def _fetch(conn: sqlite3.Connection, agent: str, *, board: str, since_id: int | 
         new_last = max(last, messages[-1]["id"])
         conn.execute(
             "INSERT INTO reads (agent, board, last_id) VALUES (?, ?, ?) "
-            "ON CONFLICT(agent, board) DO UPDATE SET last_id = excluded.last_id",
+            "ON CONFLICT(agent, board) DO UPDATE SET "
+            "last_id = max(excluded.last_id, reads.last_id)",
             (agent, board, new_last),
         )
         last = new_last
@@ -171,6 +167,8 @@ def board_post(agent: str, body: str, kind: str = "note",
         return {"error": f"unknown kind {kind!r}; expected one of {sorted(KINDS)}"}
     if not agent or not agent.strip():
         return {"error": "agent must be a non-empty string (your board identity)"}
+    if not body or not body.strip():
+        return {"error": "body must be a non-empty string"}
     with closing(_connect()) as conn, conn:
         cur = conn.execute(
             "INSERT INTO messages (board, agent, kind, body, mentions, reply_to, ts) "
@@ -215,21 +213,19 @@ def board_wait(agent: str, timeout_s: int = 90, poll_s: float = 2.0,
     if board is None:
         return {"error": "board must be a non-empty string"}
     timeout_s = max(1, min(timeout_s, 600))
+    poll_s = max(0.1, min(poll_s, 60.0))
     deadline = time.time() + timeout_s
-    first = True
     while True:
         with closing(_connect()) as conn, conn:
-            # First iteration: consume any messages that arrived while the
-            # agent was away. Later iterations: only those posted after that.
-            since = None if first else None
-            messages, _ = _fetch(conn, agent.strip(), board=board, since_id=since,
+            # _fetch(unread=True) consumes any messages since this agent's
+            # last read; repeat polls only surface messages posted after.
+            messages, _ = _fetch(conn, agent.strip(), board=board, since_id=None,
                                  unread=True, limit=500, peek=False)
         if messages:
             return {"messages": messages, "count": len(messages), "timed_out": False}
         if time.time() >= deadline:
             return {"messages": [], "count": 0, "timed_out": True}
         time.sleep(poll_s)
-        first = False
 
 
 @mcp.tool()
@@ -252,19 +248,27 @@ def board_status(agent: str | None = None, board: str = DEFAULT_BOARD) -> dict:
         last_msg = conn.execute(
             "SELECT * FROM messages WHERE board = ? ORDER BY id DESC LIMIT 1", (board,)
         ).fetchone()
-    agents = []
-    for r in per_agent:
-        last_read = reads.get(r["agent"], 0)
-        agents.append({
-            "agent": r["agent"],
-            "messages": r["n"],
-            "unread": max(0, r["max_id"] - last_read),
-            "last_read_id": last_read,
-            "last_ts": round(r["last_ts"], 3),
-        })
-    extra_unread = None
-    if agent and agent not in reads:
-        extra_unread = {"agent": agent, "messages": 0, "unread": total["max_id"], "last_read_id": 0}
+        # Unread = actual message count above the agent's cursor (ids are
+        # global across rooms, so id differences would overcount).
+        def _unread_count(agent_id: str) -> int:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM messages WHERE board = ? AND id > ?",
+                (board, reads.get(agent_id, 0)),
+            ).fetchone()
+            return row["n"]
+        agents = []
+        for r in per_agent:
+            last_read = reads.get(r["agent"], 0)
+            agents.append({
+                "agent": r["agent"],
+                "messages": r["n"],
+                "unread": _unread_count(r["agent"]),
+                "last_read_id": last_read,
+                "last_ts": round(r["last_ts"], 3),
+            })
+        extra_unread = None
+        if agent and agent not in reads:
+            extra_unread = {"agent": agent, "messages": 0, "unread": total["n"], "last_read_id": 0}
     return {
         "board": board,
         "db_path": str(DB_PATH),

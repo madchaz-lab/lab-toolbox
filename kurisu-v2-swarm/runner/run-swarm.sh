@@ -73,6 +73,10 @@ done
 [[ -n "$MODEL_ID" ]] || {
   echo "error: --model is required (the model id your seats serve; check GET <baseURL>/models)" >&2
   exit 1; }
+[[ "$WORKERS" =~ ^[0-9]+$ && "$WORKERS" -ge 1 ]] || {
+  echo "error: -w/--workers must be a positive integer" >&2; exit 1; }
+[[ "$REVIEWERS" =~ ^[0-9]+$ ]] || {
+  echo "error: -r/--reviewers must be a non-negative integer" >&2; exit 1; }
 
 # --- project → worktrees ----------------------------------------------------
 if [[ -z "$PROJECT" ]]; then
@@ -83,11 +87,19 @@ PROJECT="$(cd "$PROJECT" && pwd)"
 git -C "$PROJECT" rev-parse --git-dir >/dev/null 2>&1 || {
   echo "error: $PROJECT is not a git repository" >&2; exit 1; }
 
-RUN_ID="$(date +%Y%m%d-%H%M%S)"
+RUN_ID="$(date +%Y%m%d-%H%M%S)-$$"
 RUN_DIR="$RUNS_ROOT/$RUN_ID"
 mkdir -p "$RUN_DIR"
 
 declare -a WORK_DIRS
+declare -a LAUNCHED_PIDS=()
+rollback_worktrees() {
+  # Remove worktrees/branches created for this run (used on any failure).
+  for d in "${WORKDIRS[@]:-}"; do
+    [[ -n "$d" ]] && git -C "$PROJECT" worktree remove --force "$d" 2>/dev/null || true
+  done
+  git -C "$PROJECT" branch | grep "swarm/$RUN_ID" | xargs -r git -C "$PROJECT" branch -D >/dev/null 2>&1 || true
+}
 launch() {  # launch <role> <identity> <provider-id> <dir> <log>
   local role="$1" identity="$2" provider="$3" dir="$4" log="$5"
   local prompt
@@ -114,6 +126,7 @@ EOF
       --title "swarm ${RUN_ID} ${identity}" \
       --auto \
       "$prompt" ) >"$log" 2>&1 &
+  LAUNCHED_PIDS+=("$!")
   echo "  launched ${identity} (${provider}) pid=$! log=$log"
 }
 
@@ -127,14 +140,16 @@ i=0
 for ((n=1; n<=WORKERS; n++)); do
   wd="$RUN_DIR/worker-$n"
   seat="${SEATS[$((i % ${#SEATS[@]}))]}"
-  git -C "$PROJECT" worktree add -q -b "swarm/$RUN_ID/worker-$n" "$wd" HEAD
+  git -C "$PROJECT" worktree add -q -b "swarm/$RUN_ID/worker-$n" "$wd" HEAD \
+    || { echo "error: worktree creation failed for worker-$n — rolling back" >&2; rollback_worktrees; exit 1; }
   WORK_DIRS+=("$wd")
   echo "  worker-$n -> $wd (seat $seat)"
   i=$((i+1))
 done
 for ((n=1; n<=REVIEWERS; n++)); do
   rd="$RUN_DIR/reviewer-$n"
-  git -C "$PROJECT" worktree add -q -b "swarm/$RUN_ID/reviewer-$n" "$rd" HEAD
+  git -C "$PROJECT" worktree add -q -b "swarm/$RUN_ID/reviewer-$n" "$rd" HEAD \
+    || { echo "error: worktree creation failed for reviewer-$n — rolling back" >&2; rollback_worktrees; exit 1; }
   WORK_DIRS+=("$rd")
   echo "  reviewer-$n -> $rd"
 done
@@ -150,6 +165,21 @@ for ((n=1; n<=REVIEWERS; n++)); do
   seat="${SEATS[$(((WORKERS + n - 1) % ${#SEATS[@]}))]}"
   launch "swarm-reviewer" "reviewer-$n" "$seat" "$RUN_DIR/reviewer-$n" "$RUN_DIR/reviewer-$n.log"
 done
+
+# Post-launch health check: sessions that die within 2s (bad seat/model,
+# missing agent file, opencode error) are reported instead of silently
+# leaving an empty run behind.
+sleep 2
+dead=0
+for pid in "${LAUNCHED_PIDS[@]}"; do
+  if ! kill -0 "$pid" 2>/dev/null; then
+    echo "  WARNING: session pid=$pid died immediately — check its log" >&2
+    dead=$((dead + 1))
+  fi
+done
+if [[ "$dead" -gt 0 ]]; then
+  echo "  $dead/$((WORKERS + REVIEWERS)) sessions died on launch" >&2
+fi
 
 cat <<EOF
 

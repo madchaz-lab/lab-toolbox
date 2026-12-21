@@ -74,7 +74,9 @@ if [[ ! -x "$VENV/bin/python" ]]; then
   echo "creating venv at $VENV ..."
   python3 -m venv "$VENV"
 fi
-"$VENV/bin/pip" install --quiet --upgrade fastmcp
+"$VENV/bin/pip" install --quiet --upgrade 'fastmcp>=2.0,<5'
+"$VENV/bin/python" -c "import fastmcp; print('fastmcp', fastmcp.__version__)" \
+  || { echo "error: fastmcp import check failed in $VENV" >&2; exit 1; }
 BOARD_DB="$SWARM_HOME/board/board.sqlite3"
 echo "board db: $BOARD_DB"
 
@@ -89,16 +91,32 @@ if [[ -n "${SWARM_SEATS:-}" && "$NON_INTERACTIVE" == 1 ]]; then
   for entry in "${_seat_list[@]}"; do
     [[ -n "$entry" ]] && SEAT_ROWS+=("$entry")
   done
+elif [[ "$NON_INTERACTIVE" == 1 ]]; then
+  echo "error: --non-interactive requires SWARM_SEATS='id|baseURL|modelID|name|ctx;...'" >&2
+  exit 1
 else
   while true; do
     ask PID "seat provider id (e.g. seat1; blank = finish)" ""
     [[ -n "$PID" ]] || break
-    ask BASE "  baseURL (e.g. http://192.0.2.10:8080/v1)" ""
-    [[ -n "$BASE" ]] || { echo "  baseURL is required" >&2; continue; }
-    ask MID "  model id (what GET <baseURL>/models reports)" ""
-    [[ -n "$MID" ]] || { echo "  model id is required" >&2; continue; }
+    for existing in "${SEAT_ROWS[@]:-}"; do
+      [[ "${existing%%|*}" == "$PID" ]] && { echo "  duplicate seat id '$PID' — pick another" >&2; continue 2; }
+    done
+    while true; do
+      ask BASE "  baseURL (e.g. http://192.0.2.10:8080/v1)" ""
+      [[ -n "$BASE" ]] && break
+      echo "  baseURL is required" >&2
+    done
+    while true; do
+      ask MID "  model id (what GET <baseURL>/models reports)" ""
+      [[ -n "$MID" ]] && break
+      echo "  model id is required" >&2
+    done
     ask MNAME "  display name" "$MID"
-    ask CTX "  context window" "131072"
+    while true; do
+      ask CTX "  context window" "131072"
+      [[ "$CTX" =~ ^[0-9]+$ ]] && break
+      echo "  context window must be a number (e.g. 131072)" >&2
+    done
     SEAT_ROWS+=("$PID|$BASE|$MID|$MNAME|$CTX")
     ask MORE "add another seat? (y/n)" "n"
     [[ "$MORE" == "y" || "$MORE" == "Y" ]] || break
@@ -191,6 +209,14 @@ for entry in seats_raw.split(";"):
     if not entry:
         continue
     pid, base, mid, mname, ctx = (entry.split("|") + ["131072"])[:5]
+    if pid in providers:
+        raise SystemExit(f"duplicate seat id {pid!r} - each seat needs a unique provider id")
+    if not base or not mid:
+        raise SystemExit(f"seat {pid!r}: baseURL and model id are both required")
+    try:
+        ctx_int = int(ctx)
+    except ValueError:
+        raise SystemExit(f"seat {pid!r}: context window {ctx!r} is not a number")
     providers[pid] = {
         "name": f"{mname} ({pid})",
         "package": "@opencode/ai/providers/openai-compatible",
@@ -201,7 +227,7 @@ for entry in seats_raw.split(";"):
                 "name": mname,
                 "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
                 "compatibility": {"reasoningField": "reasoning_content", "maxTokensField": "max_tokens"},
-                "limit": {"context": int(ctx), "output": 8192},
+                "limit": {"context": ctx_int, "output": 8192},
             }
         },
     }
@@ -241,7 +267,45 @@ open(dest, "w").write(out + "\n")
 print("wrote " + dest)
 PYEOF
 
-# --- 6. agents ----------------------------------------------------------------
+# Validate the generated config parses (JSONC: strip // comments, drop
+# trailing commas, then json.loads) before calling this install done.
+if ! "$VENV/bin/python" - "$CFG_DIR/opencode.jsonc" <<'PYEOF'
+import json, re, sys
+src = open(sys.argv[1]).read()
+out_lines = []
+for line in src.splitlines():
+    in_str = False
+    cut = None
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if c == '"':
+            in_str = not in_str
+        elif c == '/' and not in_str and i + 1 < len(line) and line[i+1] == '/':
+            cut = i
+            break
+        i += 1
+    out_lines.append(line if cut is None else line[:cut])
+stripped = re.sub(r",(\s*[}\]])", r"\1", "\n".join(out_lines))
+json.loads(stripped)
+print("generated config parses")
+PYEOF
+then
+  echo "error: generated config failed validation - see above" >&2; exit 1
+fi
+
+# --- 6. plugin dependencies ----------------------------------------------------
+say "plugin dependencies"
+if command -v npm >/dev/null 2>&1; then
+  (cd "$REPO_DIR/plugin/swarm-team" && npm install --no-audit --no-fund --silent) \
+    && echo "  plugin deps installed in $REPO_DIR/plugin/swarm-team" \
+    || echo "  WARNING: npm install failed for the plugin — discipline injection may not load" >&2
+else
+  echo "  WARNING: npm not found — the swarm-team plugin needs @opencode/plugin installed" >&2
+  echo "           (install Node/npm, then: npm install in $REPO_DIR/plugin/swarm-team)" >&2
+fi
+
+# --- 7. agents ----------------------------------------------------------------
 say "installing agent files"
 for a in swarm-worker swarm-reviewer; do
   cp "$REPO_DIR/agents/$a.md" "$CFG_DIR/agents/$a.md"
