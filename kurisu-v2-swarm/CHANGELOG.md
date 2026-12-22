@@ -1,5 +1,17 @@
 # Changelog — kurisu-v2-swarm
 
+## 2026-12-22 (runner) — phase-orchestrating runner
+
+- `run-swarm.sh` extended into a phase-orchestrating runner:
+  `--planner` launches a `swarm-planner` session on the default
+  (largest-context) seat first and waits for its swarm plan to land
+  on the board (`--planner-seat`, `--planner-timeout`, default 600s)
+  before launching workers; `--solo` dispatches a single `swarm-solo`
+  session (one seat, no board/worktree); `--cleanup <run-id>`
+  removes a run's worktrees, branches, and run directory.
+- `resolve_seat` hoisted before the solo dispatch; solo log directory
+  is created up front.
+
 ## 2026-12-22 — planner + solo modes
 
 - **New `swarm-planner` agent** (read-only, primary): runs on the

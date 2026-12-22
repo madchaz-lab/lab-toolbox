@@ -161,6 +161,10 @@ for f in agents/swarm-worker.md agents/swarm-reviewer.md \
          board-mcp/server.py; do
   if [[ -s "$REPO_DIR/$f" ]]; then ok "present: $f"; else bad "missing: $f"; fi
 done
+for flag in --planner --planner-seat --solo --cleanup; do
+  if grep -q -- "$flag" "$REPO_DIR/runner/run-swarm.sh"; then ok "runner supports $flag"
+  else bad "runner missing $flag"; fi
+done
 if grep -q 'Plugin.define' "$REPO_DIR/plugin/swarm-team/index.ts"; then
   ok "plugin uses the V2 Plugin.define API"
 else
