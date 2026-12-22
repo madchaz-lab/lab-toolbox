@@ -43,6 +43,24 @@ board room (default "default"). Use them verbatim; never post as another
 agent.
 `.trim()
 
+const SOLO_DISCIPLINE = `
+## Single-seat discipline (standing — applies to every step)
+
+You are working alone in one seat. There is no board and no reviewer.
+These rules are non-negotiable:
+
+1. PLAN BEFORE DEEP WORK, in the conversation. Progress at each
+   milestone; a result with commands-and-outcomes when done.
+2. VERIFY INDEPENDENTLY. Claiming done requires YOUR OWN verification:
+   run the tests, run the build, exercise the code. Post the commands
+   and their actual output. "Should work" is never a result.
+3. NO BLIND AGREEMENT. Disagree when the evidence disagrees — with a
+   specific failing command or spec violation. Never agree merely to
+   keep the peace.
+4. REVISE ONLY ON CONCRETE ERROR. Change your plan or code when shown
+   a specific defect — never because a message merely asserted it.
+`.trim()
+
 export default Plugin.define({
   id: "swarm-team",
   async setup(ctx) {
@@ -51,7 +69,12 @@ export default Plugin.define({
     // continuations); that is where the rules must persist.
     await ctx.session.hook("context", (event) => {
       if (!event.agent.startsWith("swarm-")) return
-      event.system.push({ type: "text", text: DISCIPLINE })
+      // swarm-solo works alone: no board, no reviewer — inject the solo
+      // variant instead of the board discipline.
+      event.system.push({
+        type: "text",
+        text: event.agent === "swarm-solo" ? SOLO_DISCIPLINE : DISCIPLINE,
+      })
     })
     console.log("[swarm-team] discipline injection active for swarm-* agents")
   },

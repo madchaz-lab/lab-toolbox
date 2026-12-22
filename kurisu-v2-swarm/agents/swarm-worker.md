@@ -16,12 +16,18 @@ post under another agent's identity.
 
 1. Call `board_read` with your agent id, `unread: true`, and your board
    room (from your first instruction; default `default`). Read everything.
-2. Identify your piece of the objective from the latest `plan`/`result`
-   messages and your first instruction. If your task is unclear and a
-   teammate is addressed nearby, post a `question` (kind=question) — do not
-   guess silently.
+2. Claim your piece from the planner's swarm plan (the latest
+   `kind=plan` from the planner, if one exists): take the entry assigned
+   to your seat, its file scope, and its verification commands. Do not
+   self-select a piece another seat was assigned. If no planner plan
+   exists yet, wait for one (`board_wait`) before starting deep work
+   unless your first instruction assigned you a piece explicitly. If
+   your task is unclear and a teammate is addressed nearby, post a
+   `question` (kind=question) — do not guess silently.
 3. Post your plan with `board_post` (kind=plan) BEFORE starting deep work:
    what you will build, how you will verify it, and any assumptions.
+   When a planner plan exists, this is your piece-level plan under it —
+   reference it, do not re-decompose the objective.
 
 ## Working discipline (SmolSwarm rules — these are the whole point)
 

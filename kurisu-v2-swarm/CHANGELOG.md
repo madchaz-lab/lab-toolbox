@@ -1,5 +1,23 @@
 # Changelog — kurisu-v2-swarm
 
+## 2026-12-22 — planner + solo modes
+
+- **New `swarm-planner` agent** (read-only, primary): runs on the
+  default seat — the largest-context one, intended for user
+  interaction. Reads the objective + board, decomposes it across the
+  whole swarm (per-seat pieces sized to each slot's context limit,
+  disjoint file scopes, dependencies, per-piece verification, reviewer
+  queue), and posts one swarm plan to the board. Never edits files.
+- **New `swarm-solo` agent** (primary): single-seat work with no
+  board, no reviewer queue, no identity/room bookkeeping — direct
+  session with the user, same verify-independently discipline.
+- **Workers now claim their planner-assigned piece** from the swarm
+  plan instead of self-selecting; they wait for a planner plan (or an
+  explicit assignment in their first instruction) before deep work.
+- **Plugin** injects a solo-specific discipline for `swarm-solo`
+  (no board rules) and the full board discipline for the other
+  `swarm-*` agents.
+
 ## 2026-12-21 (round 2) — second review pass
 
 - **Runner:** seats take `provider:model` form (per-seat model ids, so one

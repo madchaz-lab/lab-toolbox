@@ -310,7 +310,7 @@ fi
 
 # --- 7. agents ----------------------------------------------------------------
 say "installing agent files"
-for a in swarm-worker swarm-reviewer; do
+for a in swarm-worker swarm-reviewer swarm-planner swarm-solo; do
   cp "$REPO_DIR/agents/$a.md" "$CFG_DIR/agents/$a.md"
   echo "  $CFG_DIR/agents/$a.md"
 done

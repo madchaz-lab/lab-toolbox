@@ -30,7 +30,7 @@ Full walkthrough (single provider → full swarm):
 | Path | What it is |
 |------|------------|
 | `board-mcp/` | Shared message board MCP server (SQLite, stateless-per-call): `board_post` / `board_read` / `board_wait` / `board_status` |
-| `agents/` | `swarm-worker` and `swarm-reviewer` agent files (wake checklist + working discipline) |
+| `agents/` | `swarm-worker`, `swarm-reviewer`, `swarm-planner` (read-only, swarm-wide decomposition) and `swarm-solo` (single-seat, no board) agent files |
 | `plugin/swarm-team/` | OpenCode V2 plugin — injects the standing discipline into every model call of `swarm-*` agents, so it survives compaction |
 | `runner/run-swarm.sh` | Launches a run: one git worktree + one headless session per worker/reviewer, seats round-robin |
 | `config/` | Config template (`setup.sh` fills it) + provider-entry shape |

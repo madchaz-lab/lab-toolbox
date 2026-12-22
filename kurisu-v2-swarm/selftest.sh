@@ -156,6 +156,7 @@ say "runner + assets"
 if bash -n "$REPO_DIR/runner/run-swarm.sh" 2>/dev/null; then ok "run-swarm.sh syntax"
 else bad "run-swarm.sh syntax"; fi
 for f in agents/swarm-worker.md agents/swarm-reviewer.md \
+         agents/swarm-planner.md agents/swarm-solo.md \
          plugin/swarm-team/index.ts plugin/swarm-team/package.json \
          board-mcp/server.py; do
   if [[ -s "$REPO_DIR/$f" ]]; then ok "present: $f"; else bad "missing: $f"; fi
@@ -167,7 +168,7 @@ else
 fi
 
 # --- 4. installed agents ----------------------------------------------------------
-for a in swarm-worker swarm-reviewer; do
+for a in swarm-worker swarm-reviewer swarm-planner swarm-solo; do
   if [[ -f "$HOME/.config/opencode/agents/$a.md" ]]; then ok "installed agent: $a"
   else bad "agent not installed in ~/.config/opencode/agents/: $a"; fi
 done
